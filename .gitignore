@@ -1,0 +1,3 @@
+node_modules/
+dist/
+/type-tests/config.generated.ts

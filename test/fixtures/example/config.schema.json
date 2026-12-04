@@ -1,0 +1,15 @@
+{
+  "pluginAlias": "Example",
+  "pluginType": "platform",
+  "schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "name": {
+        "title": "Name",
+        "type": "string",
+        "default": "Example"
+      }
+    }
+  }
+}

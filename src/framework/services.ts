@@ -246,6 +246,21 @@ export function parseServices(raw: unknown): ServiceDeclaration[] {
   });
 }
 
+export function planServiceTopology(services: readonly { readonly key: ServiceKey }[]): {
+  readonly parents: ReadonlyMap<ServiceKey, number>;
+  readonly primaryIndex: number;
+} {
+  const parents = new Map<ServiceKey, number>();
+  for (const [index, { key }] of services.entries()) {
+    for (const companion of serviceCatalog[key].companions) {
+      if (!parents.has(companion)) {
+        parents.set(companion, index);
+      }
+    }
+  }
+  return { parents, primaryIndex: services.findIndex(({ key }) => !parents.has(key)) };
+}
+
 export function characteristicHandlerSuffix(key: CharacteristicKey): Capitalize<CharacteristicKey> {
   return (key[0].toUpperCase() + key.slice(1)) as Capitalize<CharacteristicKey>;
 }

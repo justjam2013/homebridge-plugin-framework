@@ -24,7 +24,7 @@ export function createSchemaPlugin<const Selection extends Services>(
 ): PluginInitializer {
   const { implementation } = options;
   const services = parseServices(options.services);
-  const { metadata, schema }: ReturnType<typeof loadPackageSchema> = loadPackageSchema(moduleLocation);
+  const { metadata, schema, singleDevice }: ReturnType<typeof loadPackageSchema> = loadPackageSchema(moduleLocation);
   if (schemaFingerprint(schema) !== fingerprint) {
     throw new Error(`[${metadata.platformName}] Configuration schema changed. Regenerate config.generated.ts and rebuild the plugin.`);
   }
@@ -59,7 +59,7 @@ export function createSchemaPlugin<const Selection extends Services>(
           }
           return;
         }
-        const accessories: ReturnType<typeof configuredAccessories> = configuredAccessories(config);
+        const accessories: ReturnType<typeof configuredAccessories> = configuredAccessories(config, singleDevice);
         if (accessories === undefined || instances > 1) {
           return;
         }

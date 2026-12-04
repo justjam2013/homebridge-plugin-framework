@@ -134,7 +134,7 @@ function describeLiterals(schema: Schema): void {
 }
 
 async function generateConfig(moduleFilename: string, outputFilename: string): Promise<void> {
-  const { schema }: ReturnType<typeof loadPackageSchema> = loadPackageSchema(resolve(moduleFilename));
+  const { schema, singleDevice }: ReturnType<typeof loadPackageSchema> = loadPackageSchema(resolve(moduleFilename));
   const fingerprint: string = schemaFingerprint(schema);
   compileConfigValidator(schema);
 
@@ -156,7 +156,7 @@ import type { AccessoryContext as FrameworkAccessoryContext, AccessoryLifecycle 
 
 ${declarations.replace(/^export /gm, '')}
 export type { Config };
-export type AccessoryConfig = NonNullable<Config['accessories']>[number];
+export type AccessoryConfig = ${singleDevice ? "Config['device']" : "NonNullable<Config['accessories']>[number]"};
 export type AccessoryContext = FrameworkAccessoryContext<AccessoryConfig>;
 export type AccessoryLifecycle = FrameworkAccessoryLifecycle<AccessoryConfig>;
 

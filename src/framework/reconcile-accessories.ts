@@ -11,8 +11,14 @@ function isAccessoryConfig(value: unknown): value is AccessoryConfig {
     && typeof value.name === 'string' && value.name.trim().length > 0;
 }
 
-export function configuredAccessories(config: unknown): AccessoryConfig[] | undefined {
-  if (!isObject(config) || !Array.isArray(config.accessories)) {
+export function configuredAccessories(config: unknown, singleDevice: boolean): AccessoryConfig[] | undefined {
+  if (!isObject(config)) {
+    return undefined;
+  }
+  if (singleDevice) {
+    return isAccessoryConfig(config.device) ? [config.device] : undefined;
+  }
+  if (!Array.isArray(config.accessories)) {
     return undefined;
   }
   const accessories: unknown[] = config.accessories;

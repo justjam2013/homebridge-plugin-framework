@@ -434,7 +434,8 @@ test('generation reports defaults whose guarantees depend on a branch or evaluat
 test('the framework entry point exposes the initializer factory and immutable catalog', () => {
   const { characteristicCatalog, characteristicHandlerSuffix, parseServices, serviceCatalog } = require('homebridge-plugin-framework');
   assert.deepEqual(Object.keys(require('homebridge-plugin-framework')).sort(), [
-    'characteristicCatalog', 'characteristicHandlerSuffix', 'createSchemaPlugin', 'createServiceHandlers', 'parseServices', 'serviceCatalog',
+    'characteristicCatalog', 'characteristicHandlerSuffix', 'createSchemaPlugin', 'createServiceHandlers',
+    'deviceIdentityProperties', 'parseServices', 'planServiceTopology', 'serviceCatalog',
   ]);
   assert.ok(Object.isFrozen(characteristicCatalog));
   assert.ok(Object.isFrozen(characteristicCatalog.on));
@@ -511,6 +512,46 @@ test('validates standard accessory fields with developer extras and reserves ide
     }));
     assert.throws(() => createPlugin({ moduleLocation }), /framework owns|reserved.*field/i);
   }
+});
+
+test('validates single-device defaults and normalizes into the existing accessory lifecycle', async (t) => {
+  const { deviceIdentityProperties } = require('homebridge-plugin-framework');
+  const { configuredAccessories } = require('../dist/framework/reconcile-accessories.js');
+  const { directory, moduleLocation } = consumerFixture(t);
+  const document = {
+    pluginAlias: 'Example',
+    pluginType: 'platform',
+    deviceConfiguration: 'single',
+    schema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        device: {
+          type: 'object',
+          properties: { ...deviceIdentityProperties, channel: { type: 'integer', minimum: 1, default: 3 } },
+          required: ['id', 'name'],
+        },
+      },
+    },
+  };
+  const schemaPath = join(directory, 'config.schema.json');
+  writeFileSync(schemaPath, JSON.stringify(document));
+  const { schema, singleDevice } = loadPackageSchema(moduleLocation);
+  assert.equal(singleDevice, true);
+  const validate = compileConfigValidator(schema);
+  const base = { platform: 'Example' };
+  const device = { id: 'stable-id', name: 'Kitchen' };
+  assert.deepEqual(configuredAccessories(validateConfigCopy({ ...base, device }, validate), singleDevice),
+    [{ ...device, channel: 3 }]);
+  for (const config of [
+    base, { ...base, device: [device] }, { ...base, device, accessories: [] },
+    { ...base, device: { ...device, name: ' ' } }, { ...base, device: { ...device, channel: 0 } },
+  ]) {
+    assert.equal(validateConfigCopy(config, validate), undefined);
+  }
+  document.schema.properties.device.properties.id = { type: 'string', default: 'invented' };
+  writeFileSync(schemaPath, JSON.stringify(document));
+  assert.throws(() => loadPackageSchema(moduleLocation), /reserved accessory field "id"/);
 });
 
 test('reconciles serialized Homebridge accessories only with valid config and established ownership', async (t) => {

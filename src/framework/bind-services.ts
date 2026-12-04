@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import type { API, Logging, PlatformAccessory } from 'homebridge' with { "resolution-mode": "import" };
 import { isObject } from './package-schema.js';
-import { characteristicHandlerSuffix, serviceCatalog } from './services.js';
+import { characteristicHandlerSuffix, planServiceTopology, serviceCatalog } from './services.js';
 import type { parseServices, ServiceKey } from './services.js';
 
 import { planServiceUpdates } from './service-handlers.js';
@@ -91,15 +91,7 @@ export function bindServices(
   signal: AbortSignal,
   connect: (() => void)[],
 ): boolean {
-  const parents = new Map<ServiceKey, number>();
-  for (const [index, { key }] of plan.entries()) {
-    for (const companion of serviceCatalog[key].companions) {
-      if (!parents.has(companion)) {
-        parents.set(companion, index);
-      }
-    }
-  }
-  const primaryIndex = plan.findIndex(({ key }) => !parents.has(key));
+  const { parents, primaryIndex } = planServiceTopology(plan);
 
   let changed = false;
   const bound = plan.map(({ standard, existing, bindings, publishers, key }, index) => {

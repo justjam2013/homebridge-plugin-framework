@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { dirname, isAbsolute, join } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { fileURLToPath } from 'node:url';
 
 export type Schema = Record<string, unknown>;
@@ -9,6 +10,11 @@ export function schemaFingerprint(schema: Schema): string {
   // Preserve schema evaluation order, including branches and default application.
   return createHash('sha256').update(JSON.stringify(schema)).digest('hex');
 }
+
+export const deviceIdentityProperties = Object.freeze({
+  id: Object.freeze({ type: 'string', minLength: 1 }),
+  name: Object.freeze({ type: 'string', minLength: 1, pattern: '\\S' }),
+});
 
 export interface PluginMetadata {
   readonly pluginName: string;
@@ -53,6 +59,7 @@ export function findPackageManifest(filename: string): { directory: string; mani
 export function loadPackageSchema(moduleLocation: string | URL): {
   metadata: PluginMetadata;
   schema: Record<string, unknown>;
+  singleDevice: boolean;
 } {
   const filename: string = moduleLocation instanceof URL || moduleLocation.startsWith('file:')
     ? fileURLToPath(moduleLocation)
@@ -69,7 +76,7 @@ export function loadPackageSchema(moduleLocation: string | URL): {
   }
 
   const schemaPath: string = join(directory, 'config.schema.json');
-  const { pluginAlias, pluginType, schema } = readObject(schemaPath);
+  const { pluginAlias, pluginType, schema, deviceConfiguration } = readObject(schemaPath);
   if (pluginType !== 'platform' || typeof pluginAlias !== 'string' || !pluginAlias.trim()) {
     throw new Error(`${schemaPath} must declare pluginType "platform" and a non-empty pluginAlias`);
   }
@@ -82,58 +89,72 @@ export function loadPackageSchema(moduleLocation: string | URL): {
     throw new Error(`${schemaPath} must declare properties as an object and required as an array`);
   }
 
+  if (deviceConfiguration !== undefined && deviceConfiguration !== 'single' && deviceConfiguration !== 'multiple') {
+    throw new Error('deviceConfiguration must be "single" or "multiple"');
+  }
+  const singleDevice = deviceConfiguration === 'single';
   normalizeSchema(schema);
   protectPlatformFields(schema);
   const { properties, required }: Record<string, unknown> = schema;
   // These keys are accepted even when the plugin closes its root object.
+  const declared = isObject(properties) ? properties : {};
+  if (singleDevice && (Object.hasOwn(declared, 'accessories')
+    || (Array.isArray(required) && required.includes('accessories')))) {
+    throw new Error('Single-device schemas must configure "device" only');
+  }
   schema.properties = {
     ...(isObject(properties) ? properties : undefined),
     name: { ...(isObject(properties) && isObject(properties.name) ? properties.name : undefined), type: 'string' },
     _bridge: { type: 'object' },
-    accessories: accessorySchema(isObject(properties) ? properties.accessories : undefined),
+    ...(singleDevice
+      ? { device: deviceSchema(declared.device, true), accessories: false }
+      : { accessories: accessorySchema(declared.accessories, deviceConfiguration === 'multiple') }),
     platform: { type: 'string' },
   };
-  schema.required = [...new Set([...(Array.isArray(required) ? required : []), 'platform'])];
+  schema.required = [...new Set([...(Array.isArray(required) ? required : []), 'platform', ...(singleDevice ? ['device'] : [])])];
 
-  return { metadata: { pluginName: name, platformName: pluginAlias }, schema };
+  return { metadata: { pluginName: name, platformName: pluginAlias }, schema, singleDevice };
 }
 
-function accessorySchema(declaration: unknown): Schema {
+function accessorySchema(declaration: unknown, explicitIdentity: boolean): Schema {
   if (declaration !== undefined && (!isObject(declaration)
     || Object.keys(declaration).some((key: string): boolean => !['type', 'items'].includes(key))
     || (declaration.type !== undefined && declaration.type !== 'array'))) {
     throw new Error('The framework owns "accessories". Declare extra fields in accessories.items.properties.');
   }
-  const items: unknown = declaration?.items;
+  return {
+    type: 'array',
+    uniqueItemProperties: ['id'],
+    items: deviceSchema(declaration?.items, explicitIdentity),
+  };
+}
+
+function deviceSchema(items: unknown, explicitIdentity: boolean): Schema {
   if (items !== undefined && (!isObject(items)
-    || Object.keys(items).some((key: string): boolean => !['type', 'properties', 'required', 'additionalProperties'].includes(key))
+    || Object.keys(items).some(key => !['type', 'properties', 'required', 'additionalProperties'].includes(key))
     || (items.type !== undefined && items.type !== 'object')
     || (items.properties !== undefined && !isObject(items.properties))
     || (items.required !== undefined && !Array.isArray(items.required))
     || (items.additionalProperties !== undefined && typeof items.additionalProperties !== 'boolean'))) {
-    throw new Error('accessories.items must declare a single object shape for extra accessory fields');
+    throw new Error('Device schema must declare a single object shape for extra accessory fields');
   }
   const properties: Schema = isObject(items?.properties) ? items.properties : {};
   const required: unknown[] = Array.isArray(items?.required) ? items.required : [];
-  for (const field of ['id', 'name']) {
-    if (Object.hasOwn(properties, field) || required.includes(field)) {
+  for (const [field, definition] of Object.entries(deviceIdentityProperties)) {
+    if ((Object.hasOwn(properties, field) && !(explicitIdentity && isDeepStrictEqual(properties[field], definition)))
+      || (!explicitIdentity && required.includes(field))) {
       throw new Error(`Consumer schema cannot redeclare reserved accessory field "${field}"`);
     }
   }
   return {
-    type: 'array',
-    uniqueItemProperties: ['id'],
-    items: {
-      ...items,
-      type: 'object',
-      additionalProperties: items?.additionalProperties ?? false,
-      properties: {
-        ...properties,
-        id: { type: 'string', minLength: 1 },
-        name: { type: 'string', minLength: 1, pattern: '\\S' },
-      },
-      required: [...required, 'id', 'name'],
+    ...items,
+    type: 'object',
+    additionalProperties: items?.additionalProperties ?? false,
+    properties: {
+      ...properties,
+      ...deviceIdentityProperties,
     },
+    required: explicitIdentity ? [...new Set([...required, 'id', 'name'])] : [...required, 'id', 'name'],
   };
 }
 

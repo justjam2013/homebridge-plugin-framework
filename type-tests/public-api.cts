@@ -210,3 +210,39 @@ createAccessory({ implementation: MissingCool, services: [{ heaterCooler: { cool
 createAccessory({ implementation: MissingHeatCool, services: [{ heaterCooler: { heatCool: [] } }] });
 // @ts-expect-error Auto needs the heating setter.
 createAccessory({ implementation: MissingAuto, services: [{ heaterCooler: { auto: [] } }] });
+
+import { createServiceHandlers } from 'homebridge-plugin-framework';
+
+const selection = [{ heaterCooler: { heat: [] } }, { slat: ['currentTiltAngle'] }] as const;
+const heaterUpdates = createServiceHandlers(selection, 'heaterCooler', heat);
+heaterUpdates.updateCurrentTemperature(21);
+heaterUpdates.updateTargetHeaterCoolerState(1);
+heaterUpdates.updateHeatingThresholdTemperature(20);
+// @ts-expect-error Heat-only target mode.
+heaterUpdates.updateTargetHeaterCoolerState(2);
+// @ts-expect-error Cooling is unavailable on the heat subtype.
+heaterUpdates.updateCoolingThresholdTemperature(25);
+// @ts-expect-error The optional characteristic was not selected.
+heaterUpdates.updateRotationSpeed(50);
+// @ts-expect-error Name is framework-managed.
+heaterUpdates.updateName('heater');
+// @ts-expect-error Current temperature is numeric.
+heaterUpdates.updateCurrentTemperature('21');
+// @ts-expect-error Getter-only characteristics still have no SET.
+heaterUpdates.setCurrentTemperature(21);
+// @ts-expect-error The service is not declared.
+createServiceHandlers(selection, 'fanv2', new FanAndSlat().fanv2);
+// @ts-expect-error Selecting current tilt angle requires its GET.
+createServiceHandlers(selection, 'slat', new FanAndSlat().slat);
+const slatUpdates = createServiceHandlers(selection, 'slat', {
+  getCurrentSlatState: async (): Promise<0> => 0,
+  getSlatType: async (): Promise<1> => 1,
+  getCurrentTiltAngle: async (): Promise<number> => -45,
+});
+slatUpdates.updateCurrentTiltAngle(25);
+// @ts-expect-error Unselected writable characteristic.
+slatUpdates.updateTargetTiltAngle(25);
+const switchUpdates = createServiceHandlers([{ switch: [] }], 'switch', new MySwitch().switch);
+switchUpdates.updateOn(true);
+// @ts-expect-error Switch updates accept booleans.
+switchUpdates.updateOn(1);

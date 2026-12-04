@@ -170,7 +170,7 @@ type UnknownSubtypes<Entry> = Entry extends { readonly heaterCooler: infer Selec
 export type CheckServices<S extends Services> =
   [UnknownKeys<S[number]> | UnknownSubtypes<S[number]>] extends [never] ? unknown : never;
 
-type ServiceDeclaration = {
+export type ServiceDeclaration = {
   readonly key: ServiceKey;
   readonly characteristics: readonly CharacteristicKey[];
   readonly optional: readonly CharacteristicKey[];

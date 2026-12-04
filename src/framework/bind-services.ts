@@ -4,6 +4,9 @@ import { isObject } from './package-schema.js';
 import { characteristicHandlerSuffix, serviceCatalog } from './services.js';
 import type { parseServices, ServiceKey } from './services.js';
 
+import { planServiceUpdates } from './service-handlers.js';
+import type { UpdateBinding } from './service-handlers.js';
+
 type HAP = API['hap'];
 type HAPService = PlatformAccessory['services'][number];
 type HAPCharacteristic = HAPService['characteristics'][number];
@@ -47,13 +50,14 @@ function normalizeTargetCache(characteristic: HAPCharacteristic, modes: readonly
   return true;
 }
 
-export function planBindings(hap: HAP, services: ReturnType<typeof prepareServices>, implementation: object, name: string) {
+export function planBindings(hap: HAP, services: ReturnType<typeof prepareServices>, implementation: object, name: string, claimed: Set<UpdateBinding>) {
   return services.map(({ declaration, Type, existing }) => {
     const standard = new Type(name);
     const handlers: unknown = Reflect.get(implementation, declaration.key);
     if (!isObject(handlers)) {
       throw new Error(`Missing ${declaration.key} handler object`);
     }
+    const publishers = planServiceUpdates(handlers, declaration, claimed);
     const bindings = declaration.characteristics.map(key => {
       const suffix = characteristicHandlerSuffix(key);
       const characteristic = standard.getCharacteristic(hap.Characteristic[suffix]);
@@ -68,9 +72,9 @@ export function planBindings(hap: HAP, services: ReturnType<typeof prepareServic
       if (typeof get !== 'function' || (writes && typeof set !== 'function')) {
         throw new Error(`Missing handler for ${declaration.key}.${key}`);
       }
-      return { characteristic, targetModes: key === 'targetHeaterCoolerState' ? declaration.targetModes : undefined, get: get.bind(handlers), set: typeof set === 'function' ? set.bind(handlers) : undefined };
+      return { key, characteristic, targetModes: key === 'targetHeaterCoolerState' ? declaration.targetModes : undefined, get: get.bind(handlers), set: typeof set === 'function' ? set.bind(handlers) : undefined };
     });
-    return { standard, existing, bindings, key: declaration.key };
+    return { standard, existing, bindings, publishers, key: declaration.key };
   });
 }
 
@@ -82,9 +86,11 @@ export function bindServices(
   platform: string,
   id: string,
   name: string,
+  signal: AbortSignal,
+  connect: (() => void)[],
 ): boolean {
   let changed = false;
-  const bound = plan.map(({ standard, existing, bindings, key }, index) => {
+  const bound = plan.map(({ standard, existing, bindings, publishers, key }, index) => {
     const service = existing ?? accessory.addService(standard);
     const primary = index === 0;
     if (existing === undefined || service.isPrimaryService !== primary) {
@@ -113,7 +119,7 @@ export function bindServices(
       log.error(`[${platform}] ${standard.constructor.name} ${operation} failed for ${JSON.stringify(id)}: ${error instanceof Error ? error.message : String(error)}`);
       throw new hap.HapStatusError(hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
     };
-    for (const { characteristic, targetModes, get, set } of bindings) {
+    for (const { key: characteristicKey, characteristic, targetModes, get, set } of bindings) {
       let current = service.characteristics.find(item => item.UUID === characteristic.UUID);
       if (current === undefined) {
         current = service.addCharacteristic(characteristic);
@@ -126,6 +132,20 @@ export function bindServices(
           current.setProps(characteristic.props);
           changed = true;
         }
+      }
+      if (publishers !== undefined) {
+        const target: HAPCharacteristic = current;
+        connect.push((): void => {
+          publishers.set(characteristicKey, (value): void => {
+            if (signal.aborted) {
+              return;
+            }
+            if (!accepts(target, value)) {
+              throw new RangeError(`Invalid update value for ${target.displayName}`);
+            }
+            target.updateValue(value);
+          });
+        });
       }
       current.onGet(async (): Promise<boolean | number> => {
         try {

@@ -164,3 +164,42 @@ Generated read-only getters return HAP defaults. Writable characteristics use
 temporary state grouped by service within each accessory instance. Replace
 that state with device reads and writes. The generated `setup` is empty and
 receives the schema-bound `AccessoryContext`.
+
+### Publishing device updates
+
+Create each handler object as an instance field. Pass the same `services` declaration
+that you pass to `createAccessory`. The factory adds a typed `updateXyz(value)`
+method for each selected characteristic, including read-only characteristics.
+
+```typescript
+import { createServiceHandlers } from 'homebridge-plugin-framework';
+
+const services = [{ switch: [] }] as const;
+
+class MySwitch {
+  private on: boolean = false;
+
+  public readonly switch = createServiceHandlers(services, 'switch', {
+    getOn: async (): Promise<boolean> => this.on,
+    setOn: async (value: boolean): Promise<void> => { this.on = value; },
+  });
+
+  public setup(): void {}
+
+  public onDeviceChanged(value: boolean): void {
+    this.on = value;
+    this.switch.updateOn(value);
+  }
+}
+```
+
+For example, HeaterCooler supplies `this.heaterCooler.updateCurrentTemperature(value)`.
+Slat supplies `this.slat.updateCurrentTiltAngle(value)` when `currentTiltAngle`
+is selected. Each method publishes to its own HomeKit characteristic without
+calling SET or changing what the developer's GET handler returns. An active
+update with a value outside the characteristic's constraints throws `RangeError`.
+
+Updates take effect once accessory reconciliation succeeds. Calls during
+construction, setup, failed reconciliation, or after shutdown are ignored
+without buffering. Keep the latest device value available to GET so HomeKit
+can read it on demand. Existing GET/SET-only handler objects remain supported.

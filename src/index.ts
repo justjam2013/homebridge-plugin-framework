@@ -8,3 +8,5 @@ export type {
   HeaterCoolerHandlers, HeaterCoolerOptional, HeaterCoolerService, HeaterCoolerSubtype,
   Services, SlatHandlers, SlatOptional, SlatService,
 } from './framework/services.js';
+export { createServiceHandlers } from './framework/service-handlers.js';
+export type { DeclaredServiceUpdates } from './framework/service-handlers.js';

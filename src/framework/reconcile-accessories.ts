@@ -3,6 +3,7 @@ import { isObject } from './package-schema.js';
 import type { PluginMetadata } from './package-schema.js';
 import type { AccessoryConfig, AccessoryLifecycle } from './accessory.js';
 import { bindServices, planBindings, prepareServices } from './bind-services.js';
+import type { UpdateBinding } from './service-handlers.js';
 import type { parseServices } from './services.js';
 
 function isAccessoryConfig(value: unknown): value is AccessoryConfig {
@@ -28,7 +29,7 @@ export async function reconcileAccessories(
   cached: readonly PlatformAccessory[],
   Implementation: new () => AccessoryLifecycle<AccessoryConfig>,
   declarations: ReturnType<typeof parseServices>,
-  isShuttingDown: () => boolean,
+  signal: AbortSignal,
 ): Promise<void> {
   const { pluginName, platformName }: PluginMetadata = metadata;
   // Homebridge routes by package and alias. Each bridge process has its own cache.
@@ -68,24 +69,25 @@ export async function reconcileAccessories(
   });
 
   // Finish setup for every instance before changing services or cached accessories.
+  const claimed = new Set<UpdateBinding>();
   const ready: ((typeof prepared)[number] & { plan: ReturnType<typeof planBindings> })[] = [];
   for (const entry of prepared) {
-    if (isShuttingDown()) {
+    if (signal.aborted) {
       return;
     }
     const { config } = entry;
     try {
       const instance = new Implementation();
-      if (isShuttingDown()) {
+      if (signal.aborted) {
         return;
       }
       await instance.setup({ config: Object.freeze(config) });
-      if (isShuttingDown()) {
+      if (signal.aborted) {
         return;
       }
-      ready.push({ ...entry, plan: planBindings(api.hap, entry.services, instance, config.name) });
+      ready.push({ ...entry, plan: planBindings(api.hap, entry.services, instance, config.name, claimed) });
     } catch (error: unknown) {
-      if (isShuttingDown()) {
+      if (signal.aborted) {
         return;
       }
       throw new Error(`Setup failed for accessory ${JSON.stringify(config.id)}: ${error instanceof Error ? error.message : String(error)}`);
@@ -97,7 +99,7 @@ export async function reconcileAccessories(
   const updated: CacheEntry[] = [];
 
   function apply(operation: string, entries: readonly CacheEntry[], action: (accessories: PlatformAccessory[]) => void): void {
-    if (entries.length === 0 || isShuttingDown()) {
+    if (entries.length === 0 || signal.aborted) {
       return;
     }
     try {
@@ -107,10 +109,11 @@ export async function reconcileAccessories(
       throw new Error(`${operation} failed for accessory IDs [${ids}]: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
     }
   }
+  const connect: (() => void)[] = [];
   for (const { accessory, config, restored, plan } of ready) {
     const entry = { accessory, id: config.id };
     apply('Bind services', [entry], () => {
-      const changed = bindServices(api.hap, log, accessory, plan, platformName, config.id, config.name);
+      const changed = bindServices(api.hap, log, accessory, plan, platformName, config.id, config.name, signal, connect);
       if (restored === undefined) {
         accessory.context[ownershipKey] = config.id;
         created.push(entry);
@@ -134,4 +137,16 @@ export async function reconcileAccessories(
   apply('Unregister cached accessories', obsolete, entries => api.unregisterPlatformAccessories(pluginName, platformName, entries));
   // Free bridge capacity for replacements before registering them.
   apply('Register new accessories', created, entries => api.registerPlatformAccessories(pluginName, platformName, entries));
+
+  // Publish only after all registrations succeed. Setup updates are deliberately dropped.
+  if (!signal.aborted && connect.length > 0) {
+    for (const activate of connect) {
+      activate();
+    }
+    signal.addEventListener('abort', (): void => {
+      for (const binding of claimed) {
+        binding.publishers.clear();
+      }
+    }, { once: true });
+  }
 }

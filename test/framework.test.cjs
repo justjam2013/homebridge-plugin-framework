@@ -6,7 +6,7 @@ const { copyFileSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync
 const { tmpdir } = require('node:os');
 const { join } = require('node:path');
 const { pathToFileURL } = require('node:url');
-const { createSchemaPlugin } = require('homebridge-plugin-framework');
+const { createSchemaPlugin, createServiceHandlers } = require('homebridge-plugin-framework');
 const generator = require.resolve('../dist/framework/generate-config.js');
 
 function consumerFixture(t) {
@@ -434,7 +434,7 @@ test('generation reports defaults whose guarantees depend on a branch or evaluat
 test('the framework entry point exposes the initializer factory and immutable catalog', () => {
   const { characteristicCatalog, characteristicHandlerSuffix, parseServices, serviceCatalog } = require('homebridge-plugin-framework');
   assert.deepEqual(Object.keys(require('homebridge-plugin-framework')).sort(), [
-    'characteristicCatalog', 'characteristicHandlerSuffix', 'createSchemaPlugin', 'parseServices', 'serviceCatalog',
+    'characteristicCatalog', 'characteristicHandlerSuffix', 'createSchemaPlugin', 'createServiceHandlers', 'parseServices', 'serviceCatalog',
   ]);
   assert.ok(Object.isFrozen(characteristicCatalog));
   assert.ok(Object.isFrozen(characteristicCatalog.on));
@@ -731,9 +731,16 @@ test('stops setup and leaves cached accessories untouched after shutdown', async
   const HomebridgeAPI = await loadHomebridgeAPI();
   const { promise, resolve } = Promise.withResolvers();
   const setups = [];
-  class PendingSwitch extends DefaultSwitch {
+  let pending;
+  class PendingSwitch {
+    switch = createServiceHandlers([{ switch: [] }], 'switch', {
+      getOn: async () => false,
+      setOn: async () => assert.fail('SET was called'),
+    });
     setup({ config }) {
       setups.push(config.id);
+      pending = this.switch;
+      pending.updateOn(true);
       return promise;
     }
   }
@@ -760,11 +767,15 @@ test('stops setup and leaves cached accessories untouched after shutdown', async
   api.signalFinished();
   assert.deepEqual(setups, ['first']);
   api.signalShutdown();
+  pending.updateOn(true);
   resolve();
   await new Promise(setImmediate);
   assert.deepEqual(setups, ['first']);
   assert.equal(cached.displayName, 'Original');
-  assert.equal(service.getCharacteristic(api.hap.Characteristic.On).getHandler, undefined);
+  pending.updateOn(true);
+  const on = service.getCharacteristic(api.hap.Characteristic.On);
+  assert.equal(on.getHandler, undefined);
+  assert.equal(on.value, false);
   api.signalFinished();
   await new Promise(setImmediate);
   assert.deepEqual(setups, ['first']);
@@ -856,7 +867,9 @@ function declaration(key, names) {
   return key === 'heaterCooler' ? { heaterCooler: { auto: optional } } : { [key]: optional };
 }
 
-async function launchServices(t, services, implementation, cached) {
+async function launchServices(t, services, implementation, cached, accessories = [
+  { id: 'one', name: 'Device One', channel: 1 },
+]) {
   const { moduleLocation } = consumerFixture(t);
   const HomebridgeAPI = await loadHomebridgeAPI();
   const api = new HomebridgeAPI();
@@ -869,7 +882,7 @@ async function launchServices(t, services, implementation, cached) {
   api.on('updatePlatformAccessories', entries => updated.push(...entries));
   createPlugin({ moduleLocation, services, implementation })(api);
   const platform = new Platform({ error: message => errors.push(message) }, {
-    platform: 'Example', token: 'token', accessories: [{ id: 'one', name: 'Device One', channel: 1 }],
+    platform: 'Example', token: 'token', accessories,
   });
   if (cached) platform.configureAccessory(cached);
   api.signalFinished();
@@ -1065,4 +1078,132 @@ test('rejects missing selected handlers before changing the accessory cache', as
   assert.deepEqual(registered, []);
   assert.deepEqual(updated, []);
   assert.match(errors.join('\n'), /Missing handler for fanv2.rotationSpeed/);
+});
+
+test('publishes factory updates to the declared service and accessory without invoking SET', async t => {
+  const services = [
+    { heaterCooler: { heat: ['swingMode'] } }, { slat: ['swingMode', 'currentTiltAngle'] },
+  ];
+  const devices = [];
+  let writes = 0;
+  class Device {
+    heaterCooler = createServiceHandlers(services, 'heaterCooler', {
+      ...serviceHandlers([...serviceCases.heaterCooler.required, 'HeatingThresholdTemperature', 'SwingMode']),
+      setSwingMode: async () => { writes++; },
+      getRotationSpeed: async () => 99,
+      updateRotationSpeed: () => assert.fail('Unselected publisher leaked'),
+    });
+    slat = createServiceHandlers(services, 'slat', {
+      ...serviceHandlers([...serviceCases.slat.required, 'SwingMode', 'CurrentTiltAngle']),
+      getCurrentTiltAngle: async () => -45,
+    });
+    setup() {
+      devices.push(this);
+      this.heaterCooler.updateCurrentTemperature(25);
+      this.slat.updateCurrentTiltAngle(45);
+    }
+  }
+  const { api, registered, errors } = await launchServices(t, services, Device, undefined, [
+    { id: 'one', name: 'Device One', channel: 1 },
+    { id: 'two', name: 'Device Two', channel: 2 },
+  ]);
+  assert.deepEqual(errors, []);
+  assert.equal(registered.length, 2);
+  const { Characteristic, Service } = api.hap;
+  const [first, second] = devices;
+  const [heater, peerHeater] = registered.map(accessory => accessory.getService(Service.HeaterCooler));
+  const [slat, peerSlat] = registered.map(accessory => accessory.getService(Service.Slats));
+  const temperature = heater.getCharacteristic(Characteristic.CurrentTemperature);
+  const tilt = slat.getCharacteristic(Characteristic.CurrentTiltAngle);
+  const swing = heater.getCharacteristic(Characteristic.SwingMode);
+  const changes = [];
+  temperature.on('change', event => changes.push(event.newValue));
+
+  assert.notEqual(temperature.value, 25);
+  assert.notEqual(tilt.value, 45);
+  assert.equal(first.heaterCooler.updateRotationSpeed, undefined);
+  assert.equal(first.heaterCooler.getRotationSpeed, undefined);
+  assert.equal(first.heaterCooler.updateCoolingThresholdTemperature, undefined);
+  assert.equal(first.heaterCooler.updateName, undefined);
+  assert.equal(first.slat.setCurrentTiltAngle, undefined);
+
+  const slatSwing = slat.getCharacteristic(Characteristic.SwingMode);
+  const peerSwing = peerHeater.getCharacteristic(Characteristic.SwingMode);
+  const peerTilt = peerSlat.getCharacteristic(Characteristic.CurrentTiltAngle);
+  first.heaterCooler.updateCurrentTemperature(23);
+  first.heaterCooler.updateSwingMode(1);
+  first.slat.updateCurrentTiltAngle(-25);
+  second.slat.updateCurrentTiltAngle(35);
+
+  assert.deepEqual(changes, [23]);
+  assert.equal(swing.value, 1);
+  assert.equal(slatSwing.value, 0);
+  assert.equal(peerSwing.value, 0);
+  assert.equal(tilt.value, -25);
+  assert.equal(peerTilt.value, 35);
+  assert.equal(writes, 0);
+  assert.throws(() => first.heaterCooler.updateTargetHeaterCoolerState(2), RangeError);
+  assert.throws(() => first.heaterCooler.updateSwingMode(true), RangeError);
+  assert.equal(await tilt.handleGetRequest(), -45); // GET still owns the device value.
+  await swing.handleSetRequest(0);
+  assert.equal(writes, 1);
+
+  api.signalShutdown();
+  first.heaterCooler.updateCurrentTemperature(24);
+  second.slat.updateCurrentTiltAngle(40);
+  assert.deepEqual(changes, [23]);
+  assert.equal(peerTilt.value, 35);
+});
+
+test('rejects factory handlers with a different selection or shared across instances', async t => {
+  const services = [{ switch: [] }];
+  const shared = createServiceHandlers(services, 'switch', new DefaultSwitch().switch);
+  class SharedSwitch {
+    switch = shared;
+    setup() {}
+  }
+  const sharedResult = await launchServices(t, services, SharedSwitch, undefined, [
+    { id: 'one', name: 'Device One', channel: 1 },
+    { id: 'two', name: 'Device Two', channel: 2 },
+  ]);
+  assert.equal(sharedResult.registered.length, 0);
+  assert.match(sharedResult.errors[0], /must be created per accessory instance/);
+
+  class WrongSelection {
+    slat = createServiceHandlers([{ slat: ['currentTiltAngle'] }], 'slat',
+      serviceHandlers([...serviceCases.slat.required, 'CurrentTiltAngle']));
+    setup() {}
+  }
+  const mismatch = await launchServices(t, [{ slat: [] }], WrongSelection);
+  assert.equal(mismatch.registered.length, 0);
+  assert.match(mismatch.errors[0], /Factory selection does not match declared service slat/);
+  assert.throws(() => createServiceHandlers(services, 'slat', {}), /Undeclared service slat/);
+});
+
+
+test('a retired Switch handler never publishes again or binds to another accessory', async t => {
+  const services = [{ switch: [] }];
+  let writes = 0;
+  const handlers = createServiceHandlers(services, 'switch', {
+    getOn: async () => false,
+    setOn: async () => { writes++; },
+  });
+  class Switch {
+    switch = handlers;
+    setup() {}
+  }
+  const first = await launchServices(t, services, Switch);
+  assert.deepEqual(first.errors, []);
+  const { Service, Characteristic } = first.api.hap;
+  const on = first.registered[0].getService(Service.Switch).getCharacteristic(Characteristic.On);
+  handlers.updateOn(true);
+  assert.equal(on.value, true);
+  assert.equal(writes, 0);
+  first.api.signalShutdown();
+
+  const second = await launchServices(t, services, Switch);
+  assert.equal(second.registered.length, 0);
+  assert.match(second.errors[0], /must be created per accessory instance/);
+  handlers.updateOn(false);
+  assert.equal(on.value, true);
 });

@@ -64,9 +64,9 @@ export function createSchemaPlugin<const Selection extends Services>(
           return;
         }
         this.#cached = [];
-        let shuttingDown = false;
+        const lifetime = new AbortController();
         api.on('shutdown', (): void => {
-          shuttingDown = true;
+          lifetime.abort();
           this.#cached = undefined;
         });
         api.on('didFinishLaunching', async (): Promise<void> => {
@@ -79,7 +79,7 @@ export function createSchemaPlugin<const Selection extends Services>(
             if (instances === 1) {
               // The matching schema has validated the device config.
               const validatedImplementation = implementation as unknown as new () => AccessoryLifecycle<AccessoryConfig>;
-              await reconcileAccessories(api, log, metadata, accessories, cached, validatedImplementation, services, () => shuttingDown);
+              await reconcileAccessories(api, log, metadata, accessories, cached, validatedImplementation, services, lifetime.signal);
             }
           } catch (error: unknown) {
             log.error(`[${metadata.platformName}] Accessory reconciliation failed: ${error instanceof Error ? error.message : String(error)}`);

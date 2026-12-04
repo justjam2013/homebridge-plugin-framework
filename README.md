@@ -11,27 +11,45 @@ homebridge-generate-config src/index.ts src/config.generated.ts
 In an npm script, the command is available from the installed dependency. The first argument identifies the consumer module and its nearest package boundary. The second is the generated TypeScript file.
 
 ```ts
-import { createPlugin, type Switch, type SwitchContext } from './config.generated.js';
+import { createAccessory } from './config.generated.js';
+import type { AccessoryContext, AccessoryLifecycle } from './config.generated.js';
+import type { SwitchHandlers, SwitchService } from 'homebridge-plugin-framework';
 
-class MySwitch implements Switch {
-  public readonly type = 'switch';
+class MySwitch implements AccessoryLifecycle, SwitchService {
   #on = false;
 
-  public setup(_context: SwitchContext): void {}
+  public setup(_context: AccessoryContext): void {}
 
-  public async getOn(): Promise<boolean> {
-    return this.#on;
-  }
-
-  public async setOn(value: boolean): Promise<void> {
-    this.#on = value;
-  }
+  public readonly switch: SwitchHandlers = {
+    getOn: async (): Promise<boolean> => this.#on,
+    setOn: async (value: boolean): Promise<void> => {
+      this.#on = value;
+    },
+  };
 }
 
-export = createPlugin({ moduleLocation: __filename, accessories: { mySwitch: MySwitch } });
+export = createAccessory({ implementation: MySwitch, services: [{ switch: [] }] });
 ```
 
-The generated module exports the schema-bound `createPlugin`, `Config`, `AccessoryConfig`, `Switch`, and `SwitchContext`. The framework package root exports the runtime factory `createSchemaPlugin` and the generic types `Switch` and `SwitchContext` used by that generated module.
+The generated module exports the schema-bound `createAccessory`, `Config`, `AccessoryConfig`, `AccessoryContext`, and `AccessoryLifecycle`. The generated module supplies its own file location when resolving the plugin package and schema. It uses the nearest package type for `.ts` output, with `.cts` and `.mts` selecting CommonJS and ESM explicitly. Use one no-argument implementation class per plugin. The framework constructs a separate instance for each configured device and awaits its `setup({ config })` once before binding characteristic handlers. The setup context contains the validated device configuration with schema defaults applied.
+
+The first declared service is primary. This release supports the ordered tuple `[{ switch: [] }]`. The framework binds the required `On` characteristic automatically. The empty array selects zero optional characteristics.
+
+## Migrating configuration
+
+Delete the old implementation selector `type` from each entry under `accessories`. The default closed device schema rejects this old field, and invalid configuration skips reconciliation. Schemas that explicitly allow extra properties may still accept it as ordinary data. Keep device IDs, package name, and platform alias the same to retain HomeKit accessory identities. The framework reuses the existing cached Switch service and designates it primary.
+
+```json
+{
+  "platform": "ExampleSwitch",
+  "accessories": [
+    { "id": "lamp-01", "name": "Desk lamp" },
+    { "id": "fan-01", "name": "Desk fan" }
+  ]
+}
+```
+
+Regenerate `config.generated.ts` and rebuild after updating the framework or changing the schema. The runtime checks the generated schema fingerprint before registering the plugin.
 
 ## Local Creator integration
 
@@ -47,3 +65,77 @@ npm test
 ```
 
 Creator's manifest and lockfile reference the tarball under its own `vendor/` directory. The tarball is generated locally and the lockfile pins its integrity. After changing the framework package contents, repack and run `npm install ./vendor/homebridge-plugin-framework-0.1.0.tgz` in Creator to update its lockfile. Until the framework is distributed, Creator builds need this tarball and installing a packed Creator plugin elsewhere also requires providing the framework tarball.
+
+From the Creator checkout, run the live integration smoke with exact Homebridge versions:
+
+```sh
+npm run test:integration -- 2.0.0 2.5.1
+```
+
+The smoke builds and packs an independently generated plugin with the local framework tarball, installs it in a temporary Homebridge instance, checks primary Switch services and their live GET/SET behavior, and restarts the bridge to check cached IDs and service counts.
+
+## HeaterCooler, Fanv2 and Slat services
+
+Use the same generated `createAccessory` and one implementation class. Each service
+has a handler object named for its declaration key. The first declaration is the
+primary service. For example, a heater with an independently controlled fan can
+declare:
+
+```ts
+export = createAccessory({
+  implementation: MyHeater,
+  services: [
+    { heaterCooler: { heat: [] } },
+    { fanv2: ['rotationSpeed'] },
+    { slat: [] },
+  ],
+});
+```
+
+`MyHeater` can implement `AccessoryLifecycle`,
+`HeaterCoolerService<'heat'>` and
+`Fanv2Service<'rotationSpeed'>`. The corresponding handler object types are
+`HeaterCoolerHandlers`, `Fanv2Handlers` and `SlatHandlers`. Pass a union of
+optional keys to describe multiple options. Fanv2 and Slat default to an empty
+optional selection in their handler and service types.
+
+The framework exports the immutable `serviceCatalog` with required and optional
+characteristic keys, supported companions, framework-managed names and the
+HeaterCooler subtype contracts. It uses the installed HAP-NodeJS characteristic
+definitions for permissions and numeric limits. Each functional characteristic
+has an async `get<Characteristic>` handler. Writable characteristics also have an
+async `set<Characteristic>` handler. The framework supplies Name from the
+configured device name for the three new services. Switch retains its
+On-only behavior.
+
+| Service key | Required | Selectable |
+| --- | --- | --- |
+| `heaterCooler` | Active, CurrentHeaterCoolerState, TargetHeaterCoolerState, CurrentTemperature | LockPhysicalControls, RotationSpeed, SwingMode and TemperatureDisplayUnits |
+| `fanv2` | Active | CurrentFanState, TargetFanState, LockPhysicalControls, RotationDirection, RotationSpeed, SwingMode |
+| `slat` | CurrentSlatState, SlatType | SwingMode, CurrentTiltAngle, TargetTiltAngle |
+
+Choose one HeaterCooler subtype. The subtype supplies the threshold handlers and
+the allowed values for the target state.
+
+| Subtype | Target values | Required threshold handlers |
+| --- | --- | --- |
+| `heat` | Heat (1) | HeatingThresholdTemperature |
+| `cool` | Cool (2) | CoolingThresholdTemperature |
+| `heatCool` | Heat (1), Cool (2) | HeatingThresholdTemperature and CoolingThresholdTemperature |
+| `auto` | Auto (0), Heat (1), Cool (2) | HeatingThresholdTemperature and CoolingThresholdTemperature |
+
+Temperatures are always Celsius, including when TemperatureDisplayUnits is set
+to Fahrenheit. When a restored target value is outside the new subtype, the
+framework silently seeds the local HAP value with the first allowed mode. The
+next GET reads the implementation's current target state.
+
+HeaterCooler accepts one Fanv2 and one Slat as optional companions in either
+order. The framework links directly from the primary service to each declared
+companion on that accessory. Fanv2 and Slat can also be declared on their own.
+Use HeaterCooler RotationSpeed for an integrated fan whose speed is controlled
+through the HeaterCooler service. The declaration cannot determine whether
+a separate Fanv2 controls the same physical fan.
+
+Service definitions and relationship rules are based on sections 2.3.2, 8.13,
+8.18, 8.34 and the characteristic tables in
+[Apple's HAP Accessory Interface Specification, release R2](https://forum.iobroker.net/assets/uploads/files/1634848447889-apple-spezifikation-homekit.pdf).

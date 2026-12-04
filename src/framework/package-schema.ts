@@ -31,6 +31,25 @@ function readObject(path: string): Record<string, unknown> {
   }
 }
 
+export function findPackageManifest(filename: string): { directory: string; manifest: Record<string, unknown> } {
+  let directory: string = dirname(filename);
+  while (true) {
+    try {
+      const manifest = readObject(join(directory, 'package.json'));
+      return { directory, manifest };
+    } catch (error) {
+      const parent: string = dirname(directory);
+      const cause: unknown = error instanceof Error ? error.cause : undefined;
+      if (cause instanceof Error && 'code' in cause && cause.code === 'ENOENT' && parent !== directory) {
+        directory = parent;
+        continue;
+      }
+      throw error;
+    }
+  }
+
+}
+
 export function loadPackageSchema(moduleLocation: string | URL): {
   metadata: PluginMetadata;
   schema: Record<string, unknown>;
@@ -42,22 +61,7 @@ export function loadPackageSchema(moduleLocation: string | URL): {
     throw new Error('moduleLocation must be an absolute module filename or a file URL');
   }
 
-  let directory: string = dirname(filename);
-  let manifest: Record<string, unknown>;
-  while (true) {
-    try {
-      manifest = readObject(join(directory, 'package.json'));
-      break;
-    } catch (error) {
-      const parent: string = dirname(directory);
-      const cause: unknown = error instanceof Error ? error.cause : undefined;
-      if (cause instanceof Error && 'code' in cause && cause.code === 'ENOENT' && parent !== directory) {
-        directory = parent;
-        continue;
-      }
-      throw error;
-    }
-  }
+  const { directory, manifest } = findPackageManifest(filename);
 
   const { name } = manifest;
   if (typeof name !== 'string' || !name.trim()) {
@@ -111,7 +115,7 @@ function accessorySchema(declaration: unknown): Schema {
   }
   const properties: Schema = isObject(items?.properties) ? items.properties : {};
   const required: unknown[] = Array.isArray(items?.required) ? items.required : [];
-  for (const field of ['id', 'name', 'type']) {
+  for (const field of ['id', 'name']) {
     if (Object.hasOwn(properties, field) || required.includes(field)) {
       throw new Error(`Consumer schema cannot redeclare reserved accessory field "${field}"`);
     }
@@ -125,11 +129,10 @@ function accessorySchema(declaration: unknown): Schema {
       additionalProperties: items?.additionalProperties ?? false,
       properties: {
         ...properties,
-        type: { type: 'string', minLength: 1, pattern: '\\S' },
         id: { type: 'string', minLength: 1 },
         name: { type: 'string', minLength: 1, pattern: '\\S' },
       },
-      required: [...required, 'id', 'name', 'type'],
+      required: [...required, 'id', 'name'],
     },
   };
 }

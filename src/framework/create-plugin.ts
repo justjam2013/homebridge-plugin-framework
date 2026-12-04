@@ -1,27 +1,30 @@
 import type { API, DynamicPlatformPlugin, Logging, PlatformAccessory, PluginInitializer } from 'homebridge' with { "resolution-mode": "import" };
 import type { ErrorObject, ValidateFunction } from 'ajv';
-import { isObject, loadPackageSchema, schemaFingerprint } from './package-schema.js';
+import { loadPackageSchema, schemaFingerprint } from './package-schema.js';
 import { configuredAccessories, reconcileAccessories } from './reconcile-accessories.js';
-import type { AccessoryConfig, SwitchConstructor } from './switch.js';
+import type { AccessoryConfig, AccessoryLifecycle } from './accessory.js';
+import { parseServices } from './bind-services.js';
+import type { CheckServices, DeclaredHandlers, Services } from './services.js';
 import { compileConfigValidator, validateConfigCopy } from './validate-config.js';
 
-// Entry point used by generated modules. The generated wrapper checks each
-// constructor against its concrete schema type before erasing that type here.
-export function createSchemaPlugin(fingerprint: string, options: {
-  readonly moduleLocation: string | URL;
-  readonly accessories: Readonly<Record<string, SwitchConstructor<never>>>;
-}): PluginInitializer {
-  if (!isObject(options.accessories)) {
-    throw new Error('Accessory registrations must be an object');
-  }
-  const registry: Map<string, SwitchConstructor<never>> = new Map();
-  for (const [key, implementation] of Object.entries(options.accessories)) {
-    if (key.trim().length === 0 || typeof implementation !== 'function') {
-      throw new Error(`Invalid accessory registration for ${JSON.stringify(key)}`);
-    }
-    registry.set(key, implementation);
-  }
-  const { metadata, schema }: ReturnType<typeof loadPackageSchema> = loadPackageSchema(options.moduleLocation);
+export type AccessoryOptions<
+  Config extends AccessoryConfig,
+  Selection extends Services = readonly [{ readonly switch: readonly [] }],
+> = {
+  readonly services: Selection & CheckServices<NoInfer<Selection>>;
+  readonly implementation: new () => AccessoryLifecycle<Config> & DeclaredHandlers<NoInfer<Selection>>;
+};
+
+// The generated wrapper binds the concrete config type and fingerprint.
+// The runtime validates the config before invoking the erased constructor.
+export function createSchemaPlugin<const Selection extends Services>(
+  moduleLocation: string | URL,
+  fingerprint: string,
+  options: AccessoryOptions<never, Selection>,
+): PluginInitializer {
+  const { implementation } = options;
+  const services = parseServices(options.services);
+  const { metadata, schema }: ReturnType<typeof loadPackageSchema> = loadPackageSchema(moduleLocation);
   if (schemaFingerprint(schema) !== fingerprint) {
     throw new Error(`[${metadata.platformName}] Configuration schema changed. Regenerate config.generated.ts and rebuild the plugin.`);
   }
@@ -60,12 +63,6 @@ export function createSchemaPlugin(fingerprint: string, options: {
         if (accessories === undefined || instances > 1) {
           return;
         }
-        for (const accessory of accessories) {
-          if (!registry.has(accessory.type)) {
-            log.error(`[${metadata.platformName}] Unknown accessory implementation ${JSON.stringify(accessory.type)} for ${JSON.stringify(accessory.id)}.`);
-            return;
-          }
-        }
         this.#cached = [];
         let shuttingDown = false;
         api.on('shutdown', (): void => {
@@ -80,10 +77,9 @@ export function createSchemaPlugin(fingerprint: string, options: {
           this.#cached = undefined;
           try {
             if (instances === 1) {
-              // The fingerprint matched and Ajv validated the cloned config.
-              // The generated module checked the registry against that shape.
-              const validatedRegistry = registry as unknown as ReadonlyMap<string, SwitchConstructor<AccessoryConfig>>;
-              await reconcileAccessories(api, log, metadata, accessories, cached, validatedRegistry, () => shuttingDown);
+              // The matching schema has validated the device config.
+              const validatedImplementation = implementation as unknown as new () => AccessoryLifecycle<AccessoryConfig>;
+              await reconcileAccessories(api, log, metadata, accessories, cached, validatedImplementation, services, () => shuttingDown);
             }
           } catch (error: unknown) {
             log.error(`[${metadata.platformName}] Accessory reconciliation failed: ${error instanceof Error ? error.message : String(error)}`);

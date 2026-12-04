@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 import { mkdir, writeFile } from 'node:fs/promises';
-import { dirname, resolve } from 'node:path';
+import { dirname, extname, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { compile } from 'json-schema-to-typescript';
 import type { JSONSchema } from 'json-schema-to-typescript';
-import { isObject, loadPackageSchema, localReference, schemaChildren, schemaFingerprint } from './package-schema.js';
+import { findPackageManifest, isObject, loadPackageSchema, localReference, schemaChildren, schemaFingerprint } from './package-schema.js';
 import type { Schema } from './package-schema.js';
 import { compileConfigValidator } from './validate-config.js';
 
@@ -147,20 +147,21 @@ async function generateConfig(moduleFilename: string, outputFilename: string): P
   });
 
   // Keep the compiler's helper declarations private to the generated module.
+  const extension = extname(outputFilename);
+  const esm = extension === '.mts' || (extension !== '.cts'
+    && findPackageManifest(resolve(outputFilename)).manifest.type === 'module');
+  const moduleLocation = esm ? 'import.meta.url' : '__filename';
   const configModule: string = `import { createSchemaPlugin } from 'homebridge-plugin-framework';
-import type { Switch as FrameworkSwitch, SwitchContext as FrameworkSwitchContext } from 'homebridge-plugin-framework';
+import type { AccessoryContext as FrameworkAccessoryContext, AccessoryLifecycle as FrameworkAccessoryLifecycle, AccessoryOptions, Services } from 'homebridge-plugin-framework';
 
 ${declarations.replace(/^export /gm, '')}
 export type { Config };
 export type AccessoryConfig = NonNullable<Config['accessories']>[number];
-export type Switch = FrameworkSwitch<AccessoryConfig>;
-export type SwitchContext = FrameworkSwitchContext<AccessoryConfig>;
+export type AccessoryContext = FrameworkAccessoryContext<AccessoryConfig>;
+export type AccessoryLifecycle = FrameworkAccessoryLifecycle<AccessoryConfig>;
 
-export function createPlugin(options: {
-  readonly moduleLocation: string | URL;
-  readonly accessories: Readonly<Record<string, new () => Switch>>;
-}): ReturnType<typeof createSchemaPlugin> {
-  return createSchemaPlugin(${JSON.stringify(fingerprint)}, options);
+export function createAccessory<const Selection extends Services>(options: AccessoryOptions<AccessoryConfig, Selection>): ReturnType<typeof createSchemaPlugin> {
+  return createSchemaPlugin<Selection>(${moduleLocation}, ${JSON.stringify(fingerprint)}, options);
 }
 `;
   await mkdir(dirname(outputFilename), { recursive: true });

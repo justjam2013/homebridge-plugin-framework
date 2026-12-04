@@ -1,12 +1,12 @@
 import type { API, Logging, PlatformAccessory } from 'homebridge' with { "resolution-mode": "import" };
 import { isObject } from './package-schema.js';
 import type { PluginMetadata } from './package-schema.js';
-import { isSwitch } from './switch.js';
-import type { AccessoryConfig, Switch, SwitchConstructor } from './switch.js';
+import type { AccessoryConfig, AccessoryLifecycle } from './accessory.js';
+import { bindServices, planBindings, prepareServices } from './bind-services.js';
+import type { parseServices } from './bind-services.js';
 
 function isAccessoryConfig(value: unknown): value is AccessoryConfig {
   return isObject(value) && typeof value.id === 'string' && value.id.length > 0
-    && typeof value.type === 'string' && value.type.trim().length > 0
     && typeof value.name === 'string' && value.name.trim().length > 0;
 }
 
@@ -26,7 +26,8 @@ export async function reconcileAccessories(
   metadata: PluginMetadata,
   configured: readonly AccessoryConfig[],
   cached: readonly PlatformAccessory[],
-  registry: ReadonlyMap<string, SwitchConstructor<AccessoryConfig>>,
+  Implementation: new () => AccessoryLifecycle<AccessoryConfig>,
+  declarations: ReturnType<typeof parseServices>,
   isShuttingDown: () => boolean,
 ): Promise<void> {
   const { pluginName, platformName }: PluginMetadata = metadata;
@@ -59,43 +60,35 @@ export async function reconcileAccessories(
     desired.set(uuid, config);
   }
 
-  const { Service, Characteristic, HapStatusError, HAPStatus }: API['hap'] = api.hap;
+  const { Service, Characteristic }: API['hap'] = api.hap;
   const prepared = [...desired].map(([uuid, config]) => {
     const restored: PlatformAccessory | undefined = owned.get(uuid)?.accessory;
     const accessory: PlatformAccessory = restored ?? new api.platformAccessory(config.name, uuid);
-    const switches = accessory.services.filter(service => service.UUID === Service.Switch.UUID);
-    if (switches.length > 1) {
-      throw new Error(`Multiple cached Switch services for accessory ${JSON.stringify(config.id)}`);
-    }
-    return { accessory, config, restored, service: switches[0] };
+    return { accessory, config, restored, services: prepareServices(api.hap, accessory, declarations, config.id) };
   });
 
   // Finish setup for every instance before changing services or cached accessories.
-  const ready: ((typeof prepared)[number] & { instance: Switch<AccessoryConfig> })[] = [];
+  const ready: ((typeof prepared)[number] & { plan: ReturnType<typeof planBindings> })[] = [];
   for (const entry of prepared) {
     if (isShuttingDown()) {
       return;
     }
     const { config } = entry;
     try {
-      const Implementation: SwitchConstructor<AccessoryConfig> | undefined = registry.get(config.type);
-      if (Implementation === undefined) {
-        throw new Error('Missing implementation registration');
-      }
-      const instance: Switch<AccessoryConfig> = new Implementation();
-      if (!isSwitch(instance)) {
-        throw new Error('Implementation does not satisfy the Switch contract');
-      }
+      const instance = new Implementation();
       if (isShuttingDown()) {
         return;
       }
       await instance.setup({ config: Object.freeze(config) });
-      ready.push({ ...entry, instance });
+      if (isShuttingDown()) {
+        return;
+      }
+      ready.push({ ...entry, plan: planBindings(api.hap, entry.services, instance, config.name) });
     } catch (error: unknown) {
       if (isShuttingDown()) {
         return;
       }
-      throw new Error(`Setup failed for accessory ${JSON.stringify(config.id)} (${JSON.stringify(config.type)}): ${error instanceof Error ? error.message : String(error)}`);
+      throw new Error(`Setup failed for accessory ${JSON.stringify(config.id)}: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
 
@@ -114,37 +107,10 @@ export async function reconcileAccessories(
       throw new Error(`${operation} failed for accessory IDs [${ids}]: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
     }
   }
-  for (const { accessory, config, restored, service, instance } of ready) {
+  for (const { accessory, config, restored, plan } of ready) {
     const entry = { accessory, id: config.id };
-    apply('Bind Switch', [entry], () => {
-      const binding = service ?? accessory.addService(Service.Switch, config.name);
-      const on = binding.getCharacteristic(Characteristic.On);
-      const reportFailure = (operation: 'GET' | 'SET', error: unknown): never => {
-        log.error(`[${platformName}] Switch ${operation} failed for ${JSON.stringify(config.id)}: ${error instanceof Error ? error.message : String(error)}`);
-        throw new HapStatusError(HAPStatus.SERVICE_COMMUNICATION_FAILURE);
-      };
-      on.onGet(async (): Promise<boolean> => {
-        try {
-          const value: unknown = await instance.getOn();
-          if (typeof value !== 'boolean') {
-            throw new Error('getOn must return a boolean');
-          }
-          return value;
-        } catch (error: unknown) {
-          return reportFailure('GET', error);
-        }
-      });
-      on.onSet(async (value): Promise<void> => {
-        try {
-          if (typeof value !== 'boolean') {
-            throw new Error('On must be a boolean');
-          }
-          await instance.setOn(value);
-        } catch (error: unknown) {
-          reportFailure('SET', error);
-        }
-      });
-
+    apply('Bind services', [entry], () => {
+      const changed = bindServices(api.hap, log, accessory, plan, platformName, config.id, config.name);
       if (restored === undefined) {
         accessory.context[ownershipKey] = config.id;
         created.push(entry);
@@ -157,7 +123,7 @@ export async function reconcileAccessories(
       if (renamed) {
         info?.updateCharacteristic(Characteristic.Name, config.name);
       }
-      if (renamed || service === undefined) {
+      if (renamed || changed) {
         updated.push(entry);
       }
     });

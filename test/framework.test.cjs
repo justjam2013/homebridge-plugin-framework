@@ -48,8 +48,14 @@ const { loadPackageSchema, schemaFingerprint } = require('../dist/framework/pack
 const { compileConfigValidator, validateConfigCopy } = require('../dist/framework/validate-config.js');
 
 // These runtime tests isolate validation/reconciliation from generation.
+class DefaultSwitch {
+  setup() {}
+  switch = { getOn: async () => false, setOn: async () => {} };
+}
+
 function createPlugin(options) {
-  return createSchemaPlugin(schemaFingerprint(loadPackageSchema(options.moduleLocation).schema), options);
+  options = { implementation: DefaultSwitch, services: [{ switch: [] }], ...options };
+  return createSchemaPlugin(options.moduleLocation, schemaFingerprint(loadPackageSchema(options.moduleLocation).schema), options);
 }
 
 test('registers the consumer platform and accepts Homebridge lifecycle calls', async (t) => {
@@ -63,7 +69,7 @@ test('registers the consumer platform and accepts Homebridge lifecycle calls', a
     Platform = constructor;
   };
 
-  createEsmPlugin(schemaFingerprint(loadPackageSchema(moduleLocation).schema), { moduleLocation: pathToFileURL(moduleLocation).href, accessories: {} })(api);
+  createEsmPlugin(pathToFileURL(moduleLocation).href, schemaFingerprint(loadPackageSchema(moduleLocation).schema), { implementation: DefaultSwitch, services: [{ switch: [] }] })(api);
   const log = { error: message => assert.fail(message) };
   const first = new Platform(log, { platform: 'Example', token: 'first-token' }, api);
   first.configureAccessory({ UUID: 'first' });
@@ -72,6 +78,38 @@ test('registers the consumer platform and accepts Homebridge lifecycle calls', a
   assert.deepEqual(api.eventNames(), []);
   assert.deepEqual(Object.keys(first), []);
 });
+
+for (const [packageType, extension, runtimeExtension] of [
+  ['commonjs', 'ts', 'js'], ['module', 'ts', 'js'], ['commonjs', 'mts', 'mjs'], ['module', 'cts', 'cjs'],
+]) {
+  test(`generated .${extension} wrapper resolves its package and schema in a ${packageType} package`, async t => {
+    const { directory } = consumerFixture(t);
+    writeFileSync(join(directory, 'package.json'), JSON.stringify({ name: 'homebridge-example', type: packageType }));
+    const source = join(directory, 'src', 'nested');
+    mkdirSync(source, { recursive: true });
+    const entry = join(source, 'index.' + extension);
+    const generated = join(source, 'config.generated.' + extension);
+    const esm = runtimeExtension === 'mjs' || (runtimeExtension === 'js' && packageType === 'module');
+    writeFileSync(entry, `
+      import { createAccessory } from './config.generated.${runtimeExtension}';
+      class Switch {
+        setup() {}
+        switch = { getOn: async () => false, setOn: async (_value: boolean) => {} };
+      }
+      ${esm ? 'export default' : 'export ='} createAccessory({ implementation: Switch, services: [{ switch: [] }] });
+    `);
+    execFileSync(process.execPath, [generator, entry, generated]);
+    const output = join(directory, 'dist', 'generated');
+    execFileSync(process.execPath, [
+      require.resolve('typescript/bin/tsc'), '--strict', '--skipLibCheck', '--module', 'Node16',
+      '--typeRoots', join(__dirname, '../node_modules/@types'), '--outDir', output, entry,
+    ], { cwd: directory, stdio: 'inherit' });
+    const { default: register } = await import(pathToFileURL(join(output, 'index.' + runtimeExtension)).href);
+    const calls = [];
+    register({ registerPlatform: (...args) => calls.push(args.slice(0, 2)) });
+    assert.deepEqual(calls, [['homebridge-example', 'Example']]);
+  });
+}
 
 test('loads package metadata and applies defaults to independent copies', (t) => {
   const { moduleLocation } = consumerFixture(t);
@@ -147,7 +185,7 @@ test('protects platform and _bridge through root composition and local reference
       { patternProperties: { [`^${field}$`]: {} } },
     ]) {
       useSchema(schema);
-      assert.throws(() => createPlugin({ moduleLocation, accessories: {} }), new RegExp(`reserved Homebridge field "${field}"`));
+      assert.throws(() => createPlugin({ moduleLocation }), new RegExp(`reserved Homebridge field "${field}"`));
     }
   }
 
@@ -159,7 +197,7 @@ test('protects platform and _bridge through root composition and local reference
   assert.equal(validateConfigCopy({ platform: 'Example', _bridge: 'bridge' }, validate), undefined);
   assert.equal(validateConfigCopy({ platform: 'Example', name: 'x' }, validate), undefined);
   useSchema({ allOf: [{ properties: { name: { type: 'string', nullable: true } } }] });
-  assert.throws(() => createPlugin({ moduleLocation, accessories: {} }), /Homebridge field "name" must use type "string"/);
+  assert.throws(() => createPlugin({ moduleLocation }), /Homebridge field "name" must use type "string"/);
 });
 
 test('logs validation errors without changing input and accepts later valid instances', (t) => {
@@ -167,7 +205,7 @@ test('logs validation errors without changing input and accepts later valid inst
   const api = new EventEmitter();
   let Platform;
   api.registerPlatform = (_plugin, _alias, constructor) => { Platform = constructor; };
-  createPlugin({ moduleLocation, accessories: {} })(api);
+  createPlugin({ moduleLocation })(api);
 
   const errors = [];
   const log = { error: message => errors.push(message) };
@@ -195,14 +233,14 @@ test('logs validation errors without changing input and accepts later valid inst
   const errorCount = errors.length;
   const nextApi = new EventEmitter();
   nextApi.registerPlatform = api.registerPlatform;
-  createPlugin({ moduleLocation, accessories: {} })(nextApi);
+  createPlugin({ moduleLocation })(nextApi);
   new Platform(log, { platform: 'Example', token: 'configured' }, api);
   assert.equal(errors.length, errorCount);
 });
 
 test('resolves deterministically and reports a missing schema at the nearest package boundary', (t) => {
   const { directory, moduleLocation } = consumerFixture(t);
-  const definition = { moduleLocation: pathToFileURL(moduleLocation), accessories: {} };
+  const definition = { moduleLocation: pathToFileURL(moduleLocation) };
   assert.equal(typeof createPlugin(definition), 'function');
   assert.throws(() => createPlugin({ ...definition, moduleLocation: 'dist/index.js' }), /absolute module filename/);
 
@@ -230,7 +268,7 @@ test('generates Config with the required fields and materialized defaults', (t) 
     const validated: Config = {
       platform: 'Example', token: 'secret', enabled: true,
       settings: { interval: 5, label: 'device' }, devices: [{ id: 'a', active: true }],
-      accessories: [{ id: 'serial', name: 'Lamp', type: 'mySwitch', channel: 2, enabled: true }],
+      accessories: [{ id: 'serial', name: 'Lamp', channel: 2, enabled: true }],
     };
     const { platform, token, enabled: defaulted, ...withoutRequiredFields } = validated;
     // @ts-expect-error Homebridge supplies the required platform field.
@@ -255,15 +293,15 @@ test('generates Config with the required fields and materialized defaults', (t) 
       const unit: string = combined.combined.unit;
     }
     // @ts-expect-error The framework requires a string ID.
-    const wrongId: Config = { ...validated, accessories: [{ id: 1, name: 'Lamp', type: 'mySwitch', channel: 2, enabled: true }] };
+    const wrongId: Config = { ...validated, accessories: [{ id: 1, name: 'Lamp', channel: 2, enabled: true }] };
     // @ts-expect-error The framework requires a name.
-    const missingName: Config = { ...validated, accessories: [{ id: 'serial', type: 'mySwitch', channel: 2, enabled: true }] };
-    // @ts-expect-error The framework requires an implementation key.
-    const missingType: Config = { ...validated, accessories: [{ id: 'serial', name: 'Lamp', channel: 2, enabled: true }] };
+    const missingName: Config = { ...validated, accessories: [{ id: 'serial', channel: 2, enabled: true }] };
+    // @ts-expect-error The framework no longer defines an implementation selector.
+    const legacyType: Config = { ...validated, accessories: [{ id: 'serial', name: 'Lamp', type: 'mySwitch', channel: 2, enabled: true }] };
     // @ts-expect-error The developer's channel is required.
-    const missingChannel: Config = { ...validated, accessories: [{ id: 'serial', name: 'Lamp', type: 'mySwitch', enabled: true }] };
+    const missingChannel: Config = { ...validated, accessories: [{ id: 'serial', name: 'Lamp', enabled: true }] };
     // @ts-expect-error The developer's enabled default is materialized.
-    const missingAccessoryDefault: Config = { ...validated, accessories: [{ id: 'serial', name: 'Lamp', type: 'mySwitch', channel: 2 }] };
+    const missingAccessoryDefault: Config = { ...validated, accessories: [{ id: 'serial', name: 'Lamp', channel: 2 }] };
     if (validated.accessories) {
       const id: string = validated.accessories[0].id;
       const name: string = validated.accessories[0].name;
@@ -278,7 +316,7 @@ test('generates Config with the required fields and materialized defaults', (t) 
     validated.devices[0];
   `);
   execFileSync(process.execPath, [
-    require.resolve('typescript/bin/tsc'), '--noEmit', '--strict', '--skipLibCheck', '--module', 'Node16', check,
+    require.resolve('typescript/bin/tsc'), '--noEmit', '--strict', '--skipLibCheck', '--module', 'Node16', '--typeRoots', join(__dirname, '../node_modules/@types'), check,
   ], { cwd: directory, stdio: 'inherit' });
 });
 
@@ -303,32 +341,27 @@ test('binds generated Switch contracts to runtime config and rejects stale schem
 
   const consumer = join(directory, 'consumer.ts');
   writeFileSync(consumer, `
-    import { createPlugin, type Switch, type SwitchContext } from './config.generated.js';
+    import { createAccessory, type AccessoryContext, type AccessoryLifecycle } from './config.generated.js';
+    import type { SwitchHandlers } from 'homebridge-plugin-framework';
 
     export const calls: string[] = [];
 
-    class LanSwitch implements Switch {
-      public readonly type = 'switch';
-      public async setup({ config }: SwitchContext): Promise<void> {
-        calls.push('lan:' + config.settings.host.toUpperCase() + ':' + config.channel.toFixed());
+    class LanSwitch implements AccessoryLifecycle {
+      public async setup({ config }: AccessoryContext): Promise<void> {
+        calls.push(config.id + ':' + config.settings.host.toUpperCase() + ':' + config.channel.toFixed()
+          + ':' + (config.optionalSettings === null));
       }
-      public async getOn(): Promise<boolean> { return false; }
-      public async setOn(_value: boolean): Promise<void> {}
+      public readonly switch: SwitchHandlers = {
+        getOn: async () => false,
+        setOn: async (_value: boolean) => {},
+      };
     }
 
-    class BackupSwitch extends LanSwitch {
-      public override setup({ config }: SwitchContext): Promise<void> {
-        const settings = config.optionalSettings;
-        calls.push('backup:' + config.settings.host + ':' + (settings === null));
-        return Promise.resolve();
-      }
-    }
-
-    export const register = (moduleLocation: string) =>
-      createPlugin({ moduleLocation, accessories: { lan: LanSwitch, backup: BackupSwitch } });
+    export const register = () =>
+      createAccessory({ implementation: LanSwitch, services: [{ switch: [] }] });
   `);
   execFileSync(process.execPath, [
-    require.resolve('typescript/bin/tsc'), '--strict', '--skipLibCheck', '--module', 'Node16', consumer,
+    require.resolve('typescript/bin/tsc'), '--strict', '--skipLibCheck', '--module', 'Node16', '--typeRoots', join(__dirname, '../node_modules/@types'), consumer,
   ], { cwd: directory, stdio: 'inherit' });
   const { register, calls } = require(join(directory, 'consumer.js'));
   const HomebridgeAPI = await loadHomebridgeAPI();
@@ -342,13 +375,13 @@ test('binds generated Switch contracts to runtime config and rejects stale schem
     api.on('registerPlatform', (_alias, Platform) => {
       new Platform(log, { platform: 'Example', token: 'configured', accessories });
     });
-    register(moduleLocation)(api);
+    register()(api);
     api.signalFinished();
     await new Promise(setImmediate);
   }
 
-  const first = { id: 'a', name: 'First', type: 'lan', channel: 2, settings: {} };
-  const second = { id: 'b', name: 'Backup', type: 'backup', channel: 3, settings: {}, optionalSettings: null };
+  const first = { id: 'a', name: 'First', channel: 2, settings: {} };
+  const second = { id: 'b', name: 'Backup', channel: 3, settings: {}, optionalSettings: null };
   for (const invalid of [{ ...first, settings: 123 }, { ...first, channel: undefined }]) {
     await launch([invalid]);
   }
@@ -358,13 +391,13 @@ test('binds generated Switch contracts to runtime config and rejects stale schem
   assert.match(errors.join('\n'), /required.*"channel"/);
 
   await launch([first, second]);
-  assert.deepEqual(calls, ['lan:LOCAL.EXAMPLE:2', 'backup:local.example:true']);
+  assert.deepEqual(calls, ['a:LOCAL.EXAMPLE:2:false', 'b:LOCAL.EXAMPLE:3:true']);
   assert.deepEqual(registered.map(accessory => accessory.displayName), ['First', 'Backup']);
   assert.deepEqual(first.settings, {});
 
   item.properties.settings.properties.host.default = 'changed.example';
   writeFileSync(schemaPath, JSON.stringify(document));
-  assert.throws(() => register(moduleLocation), /Regenerate config.generated.ts/);
+  assert.throws(() => register(), /Regenerate config.generated.ts/);
 
   for (const incompatible of ['string', ['object', 'integer']]) {
     item.properties.settings.type = incompatible;
@@ -398,16 +431,32 @@ test('generation reports defaults whose guarantees depend on a branch or evaluat
   }
 });
 
-test('the framework entry point exposes only the initializer factory', () => {
-  assert.deepEqual(Object.keys(require('homebridge-plugin-framework')), ['createSchemaPlugin']);
+test('the framework entry point exposes the initializer factory and immutable catalog', () => {
+  assert.deepEqual(Object.keys(require('homebridge-plugin-framework')), ['createSchemaPlugin', 'serviceCatalog']);
+  const { serviceCatalog } = require('homebridge-plugin-framework');
+  assert.ok(Object.isFrozen(serviceCatalog.heaterCooler.optional));
+  assert.deepEqual(serviceCatalog.heaterCooler.companions, ['fanv2', 'slat']);
+});
+
+test('rejects unsupported service declarations passed by JavaScript callers', (t) => {
+  const { moduleLocation } = consumerFixture(t);
+  for (const services of [[], [{ lightbulb: [] }], [{ switch: [], lightbulb: [] }],
+    [{ switch: ['name'] }], [{ switch: [] }, { switch: [] }],
+    [{ heaterCooler: ['rotationSpeed'] }], [{ heaterCooler: {} }],
+    [{ heaterCooler: { warm: [] } }], [{ heaterCooler: { heat: [], cool: [] } }],
+    [{ heaterCooler: { heat: [], cool: undefined } }], [{ heaterCooler: { heat: ['heatingThresholdTemperature'] } }],
+    [{ heaterCooler: { cool: ['rotationSpeed', 'rotationSpeed'] } }], [{ heaterCooler: { auto: ['currentTemperature'] } }], [{ slat: ['swingMode', 'swingMode'] }],
+    [{ fanv2: [] }, { slat: [] }], [{ fan: [] }]]) {
+    assert.throws(() => createPlugin({ moduleLocation, services }), /service declaration|supported service|optional characteristics|companion service|supported HeaterCooler subtype/);
+  }
 });
 
 test('validates standard accessory fields with developer extras and reserves identity declarations', (t) => {
   const { directory, moduleLocation } = consumerFixture(t);
   const validate = compileConfigValidator(loadPackageSchema(moduleLocation).schema);
   const base = { platform: 'Example', token: 'configured' };
-  const first = { id: '__proto__', name: 'Kitchen', type: 'mySwitch', channel: 1 };
-  const second = { id: ' __proto__ ', name: 'Kitchen', type: 'mySwitch', channel: 2 };
+  const first = { id: '__proto__', name: 'Kitchen', channel: 1 };
+  const second = { id: ' __proto__ ', name: 'Kitchen', channel: 2 };
   assert.deepEqual(validateConfigCopy({ ...base, accessories: [first, second] }, validate).accessories,
     [{ ...first, enabled: true }, { ...second, enabled: true }]);
   assert.equal(first.enabled, undefined);
@@ -425,14 +474,14 @@ test('validates standard accessory fields with developer extras and reserves ide
     { properties: { accessories: { default: [] } } },
     { properties: { accessories: { items: { properties: { id: { default: 'assigned' } } } } } },
     { properties: { accessories: { items: { required: ['name'] } } } },
-    { properties: { accessories: { items: { properties: { type: { const: 'mySwitch' } } } } } },
+    { properties: { accessories: { items: { properties: { name: { const: 'Kitchen' } } } } } },
     { allOf: [{ properties: { accessories: { type: 'null' } } }] },
     { patternProperties: { '^accessories$': { type: 'null' } } },
   ]) {
     writeFileSync(join(directory, 'config.schema.json'), JSON.stringify({
       pluginAlias: 'Example', pluginType: 'platform', schema: { type: 'object', ...spec },
     }));
-    assert.throws(() => createPlugin({ moduleLocation, accessories: {} }), /framework owns|reserved.*field/i);
+    assert.throws(() => createPlugin({ moduleLocation }), /framework owns|reserved.*field/i);
   }
 });
 
@@ -442,9 +491,9 @@ test('reconciles serialized Homebridge accessories only with valid config and es
   const errors = [];
   const log = { error: message => errors.push(message) };
   const base = { platform: 'Example', name: 'First platform name' };
-  const keep = { id: 'serial-1', name: 'First name', type: 'mySwitch' };
-  const remove = { id: 'serial-2', name: 'Obsolete', type: 'mySwitch' };
-  const add = { id: 'serial-3', name: 'New', type: 'mySwitch' };
+  const keep = { id: 'serial-1', name: 'First name' };
+  const remove = { id: 'serial-2', name: 'Obsolete' };
+  const add = { id: 'serial-3', name: 'New' };
 
   function prepare(config, cached = [], secondConfig) {
     const api = new HomebridgeAPI();
@@ -479,6 +528,22 @@ test('reconciles serialized Homebridge accessories only with valid config and es
   const restore = accessory => Accessory.deserialize(JSON.parse(JSON.stringify(Accessory.serialize(accessory))));
   const restored = restore(original);
   const old = restore(obsolete);
+  const restoredSwitch = restored.getService(hap.Service.Switch);
+  assert.equal(original.getService(hap.Service.Switch).isPrimaryService, true);
+  assert.deepEqual(original.getService(hap.Service.Switch).characteristics.map(({ UUID }) => UUID),
+    [hap.Characteristic.On.UUID]);
+  // Simulate a Switch serialized by the old framework with no primary flag.
+  restoredSwitch.setPrimaryService(false);
+  restoredSwitch.addCharacteristic(hap.Characteristic.Name).updateValue('Legacy optional name');
+  const sameName = prepare({ ...base, accessories: [keep] }, [restored]);
+  await sameName.launch();
+  assert.deepEqual(sameName.calls.updated, [restored]);
+  assert.equal(restored.getService(hap.Service.Switch), restoredSwitch);
+  assert.equal(restoredSwitch.isPrimaryService, true);
+  assert.deepEqual(restoredSwitch.characteristics.map(({ UUID }) => UUID), [hap.Characteristic.On.UUID]);
+  const stable = prepare({ ...base, accessories: [keep] }, [restore(restored)]);
+  await stable.launch();
+  assert.deepEqual(stable.calls.updated, []);
   const foreign = new Accessory('Foreign', hap.uuid.generate('foreign'));
   foreign.context = { ...original.context };
   const renamed = { ...keep, name: 'Renamed' };
@@ -506,10 +571,9 @@ test('reconciles serialized Homebridge accessories only with valid config and es
   const noChanges = { registered: [], updated: [], removed: [] };
   for (const invalid of [
     { ...base, accessories: [keep, renamed] },
-    { ...base, accessories: [{ name: 'No ID', type: 'mySwitch' }] },
+    { ...base, accessories: [{ name: 'No ID' }] },
     { ...base, name: 9, accessories: [] },
-    { ...base, accessories: [{ ...keep, type: 'toString' }] },
-    { ...base, accessories: [{ ...keep, type: undefined }] },
+    { ...base, accessories: [{ ...keep, type: 'mySwitch' }] },
     base,
   ]) {
     const unsafe = prepare(invalid, [restored, old]);
@@ -521,7 +585,7 @@ test('reconciles serialized Homebridge accessories only with valid config and es
   await duplicated.launch();
   assert.deepEqual(duplicated.calls, noChanges);
   assert.match(errors.join('\n'), /uniqueItemProperties/);
-  assert.match(errors.join('\n'), /Unknown accessory implementation "toString"/);
+  assert.match(errors.join('\n'), /additional properties.*"type"/);
   assert.match(errors.join('\n'), /Multiple platform instances/);
 
   const collision = new Accessory('Foreign with conflicting UUID', restored.UUID);
@@ -554,36 +618,32 @@ test('awaits setup with the validated config and aborts reconciliation on implem
   const { promise, resolve } = Promise.withResolvers();
   const configs = [];
   class WorkingSwitch {
-    type = 'switch';
     setup(context) {
       assert.deepEqual(Object.keys(context), ['config']);
       configs.push(context.config);
       return promise;
     }
-    async getOn() { throw new Error('read failed'); }
-    async setOn() { throw new Error('write failed'); }
+    switch = {
+      getOn: async () => { throw new Error('read failed'); },
+      setOn: async () => { throw new Error('write failed'); },
+    };
   }
   class FailedSwitch extends WorkingSwitch {
-    async setup() { throw new Error('setup rejected'); }
+    async setup({ config }) {
+      if (config.id === 'bad') throw new Error('setup rejected');
+    }
   }
   class ThrowsDuringSetup extends WorkingSwitch {
-    setup() { throw new Error('setup threw'); }
+    setup({ config }) {
+      if (config.id === 'bad') throw new Error('setup threw');
+    }
   }
-  class WrongType extends WorkingSwitch { type = 'working'; }
-  const implementations = {
-    working: WorkingSwitch,
-    failed: FailedSwitch,
-    throws: ThrowsDuringSetup,
-    wrongType: WrongType,
-    invalid: class {},
-    arrow: () => ({}),
-  };
-  for (const accessories of [null, [], { blank: null }, { ' ': WorkingSwitch }]) {
-    assert.throws(() => createPlugin({ moduleLocation, accessories }), /[Aa]ccessory registration/);
+  class ThrowsDuringConstruction extends WorkingSwitch {
+    constructor() { throw new Error('constructor threw'); }
   }
 
   const HomebridgeAPI = await loadHomebridgeAPI();
-  function start(accessories, cached = []) {
+  function start(implementation, accessories, cached = []) {
     const api = new HomebridgeAPI();
     let Platform;
     const changes = [];
@@ -592,7 +652,7 @@ test('awaits setup with the validated config and aborts reconciliation on implem
     for (const event of ['registerPlatformAccessories', 'updatePlatformAccessories', 'unregisterPlatformAccessories']) {
       api.on(event, entries => changes.push(...entries));
     }
-    createPlugin({ moduleLocation, accessories: implementations })(api);
+    createPlugin({ moduleLocation, implementation })(api);
     const platform = new Platform({ error: message => errors.push(message) }, {
       platform: 'Example', token: 'configured', accessories,
     });
@@ -601,13 +661,15 @@ test('awaits setup with the validated config and aborts reconciliation on implem
     return { api, changes, errors };
   }
 
-  const config = { id: 'working', name: 'Working', type: 'working', channel: 1 };
-  const running = start([config]);
+  const config = { id: 'working', name: 'Working', channel: 1 };
+  const running = start(WorkingSwitch, [config]);
   assert.deepEqual(configs, [{ ...config, enabled: true }]);
   assert.equal(Object.hasOwn(config, 'enabled'), false);
   assert.deepEqual(running.changes, []);
+  running.api.signalFinished();
   resolve();
   await new Promise(setImmediate);
+  assert.equal(configs.length, 1);
   assert.equal(running.changes.length, 1);
   const [original] = running.changes;
   const { Service, Characteristic } = running.api.hap;
@@ -617,18 +679,16 @@ test('awaits setup with the validated config and aborts reconciliation on implem
   assert.match(running.errors.join('\n'), /GET failed.*read failed/);
   assert.match(running.errors.join('\n'), /SET failed.*write failed/);
 
-  for (const [type, failure] of [
-    ['failed', /setup rejected/],
-    ['throws', /setup threw/],
-    ['wrongType', /Switch contract/],
-    ['invalid', /Switch contract/],
-    ['arrow', /not a constructor/],
+  for (const [implementation, failure] of [
+    [FailedSwitch, /setup rejected/],
+    [ThrowsDuringSetup, /setup threw/],
+    [ThrowsDuringConstruction, /constructor threw/],
   ]) {
     const Accessory = running.api.platformAccessory;
     const restored = Accessory.deserialize(JSON.parse(JSON.stringify(Accessory.serialize(original))));
-    const failed = start([
+    const failed = start(implementation, [
       { ...config, name: 'Renamed' },
-      { ...config, id: 'bad', type },
+      { ...config, id: 'bad' },
     ], [restored]);
     await new Promise(setImmediate);
     assert.deepEqual(failed.changes, []);
@@ -645,18 +705,15 @@ test('stops setup and leaves cached accessories untouched after shutdown', async
   const HomebridgeAPI = await loadHomebridgeAPI();
   const { promise, resolve } = Promise.withResolvers();
   const setups = [];
-  class PendingSwitch {
-    type = 'switch';
+  class PendingSwitch extends DefaultSwitch {
     setup({ config }) {
       setups.push(config.id);
       return promise;
     }
-    async getOn() { return false; }
-    async setOn() {}
   }
 
   const api = new HomebridgeAPI();
-  const first = { id: 'first', name: 'Renamed', type: 'pending', channel: 1 };
+  const first = { id: 'first', name: 'Renamed', channel: 1 };
   const second = { ...first, id: 'second' };
   const marker = 'homebridge-plugin-creator:accessory:v1';
   const uuid = api.hap.uuid.generate(JSON.stringify([marker, 'homebridge-example', 'Example', first.id]));
@@ -673,7 +730,7 @@ test('stops setup and leaves cached accessories untouched after shutdown', async
     api.on(event, () => assert.fail(event));
   }
 
-  createPlugin({ moduleLocation, accessories: { pending: PendingSwitch } })(api);
+  createPlugin({ moduleLocation, implementation: PendingSwitch })(api);
   api.signalFinished();
   assert.deepEqual(setups, ['first']);
   api.signalShutdown();
@@ -703,8 +760,8 @@ test('reports failed cache apply operation and IDs after earlier changes', async
     const platform = new Platform({ error: message => errors.push(message) }, {
       platform: pluginAlias,
       accessories: [
-        { id: 'new-1', name: 'New One', type: 'mySwitch' },
-        { id: 'new-2', name: 'New Two', type: 'mySwitch' },
+        { id: 'new-1', name: 'New One' },
+        { id: 'new-2', name: 'New Two' },
       ],
     });
     platform.configureAccessory(obsolete);
@@ -723,4 +780,263 @@ test('reports failed cache apply operation and IDs after earlier changes', async
   assert.deepEqual(calls, ['removed', 'registration attempted']);
   assert.equal(errors.length, 1);
   assert.match(errors[0], /Register new accessories failed.*"new-1", "new-2".*injected registration failure/);
+});
+
+const serviceCases = {
+  heaterCooler: {
+    hapName: 'HeaterCooler',
+    required: ['Active', 'CurrentHeaterCoolerState', 'TargetHeaterCoolerState', 'CurrentTemperature'],
+    optional: ['LockPhysicalControls', 'RotationSpeed', 'SwingMode', 'TemperatureDisplayUnits'],
+    minimum: [],
+  },
+  fanv2: {
+    hapName: 'Fanv2',
+    required: ['Active'],
+    optional: ['CurrentFanState', 'TargetFanState', 'LockPhysicalControls', 'RotationDirection', 'RotationSpeed', 'SwingMode'],
+    minimum: [],
+  },
+  slat: {
+    hapName: 'Slats',
+    required: ['CurrentSlatState', 'SlatType'],
+    optional: ['SwingMode', 'CurrentTiltAngle', 'TargetTiltAngle'],
+    minimum: [],
+  },
+};
+
+const readOnly = new Set([
+  'CurrentHeaterCoolerState', 'CurrentTemperature', 'CurrentFanState', 'CurrentSlatState', 'SlatType', 'CurrentTiltAngle',
+]);
+const samples = {
+  Active: 1, CurrentHeaterCoolerState: 2, TargetHeaterCoolerState: 1, CurrentTemperature: 21.1,
+  LockPhysicalControls: 1, RotationSpeed: 50, SwingMode: 1, CoolingThresholdTemperature: 26,
+  HeatingThresholdTemperature: 20, TemperatureDisplayUnits: 1, CurrentFanState: 2, TargetFanState: 1,
+  RotationDirection: 1, CurrentSlatState: 2, SlatType: 1, CurrentTiltAngle: -45, TargetTiltAngle: 45,
+};
+
+function serviceHandlers(names, values = samples) {
+  const handlers = {};
+  const state = { ...values };
+  for (const name of names) {
+    handlers['get' + name] = async () => state[name];
+    if (!readOnly.has(name)) {
+      handlers['set' + name] = async value => { state[name] = value; };
+    }
+  }
+  return handlers;
+}
+
+function declaration(key, names) {
+  const optional = names.map(name => name[0].toLowerCase() + name.slice(1));
+  return key === 'heaterCooler' ? { heaterCooler: { auto: optional } } : { [key]: optional };
+}
+
+async function launchServices(t, services, implementation, cached) {
+  const { moduleLocation } = consumerFixture(t);
+  const HomebridgeAPI = await loadHomebridgeAPI();
+  const api = new HomebridgeAPI();
+  const registered = [];
+  const updated = [];
+  const errors = [];
+  let Platform;
+  api.on('registerPlatform', (_alias, constructor) => { Platform = constructor; });
+  api.on('registerPlatformAccessories', entries => registered.push(...entries));
+  api.on('updatePlatformAccessories', entries => updated.push(...entries));
+  createPlugin({ moduleLocation, services, implementation })(api);
+  const platform = new Platform({ error: message => errors.push(message) }, {
+    platform: 'Example', token: 'token', accessories: [{ id: 'one', name: 'Device One', channel: 1 }],
+  });
+  if (cached) platform.configureAccessory(cached);
+  api.signalFinished();
+  await new Promise(setImmediate);
+  return { api, registered, updated, errors };
+}
+
+for (const [key, { hapName, required, optional, minimum }] of Object.entries(serviceCases)) {
+  test(`binds ${key} with its complete HAP contract and selected options only`, async t => {
+    let cached;
+    for (const selected of [optional, minimum]) {
+      const thresholds = key === 'heaterCooler' ? ['HeatingThresholdTemperature', 'CoolingThresholdTemperature'] : [];
+      const names = [...required, ...thresholds, ...selected];
+      let setups = 0;
+      class Device {
+        [key] = serviceHandlers([...required, ...thresholds, ...optional]);
+        setup({ config }) {
+          assert.equal(config.id, 'one');
+          assert.ok(Object.isFrozen(config));
+          assert.equal(config.enabled, true);
+          setups++;
+        }
+      }
+      const { api, registered, updated, errors } = await launchServices(t, [declaration(key, selected)], Device, cached);
+      assert.deepEqual(errors, []);
+      assert.equal(setups, 1);
+      const { Service, Characteristic } = api.hap;
+      const previous = cached?.getService(Service[hapName]);
+      const accessory = cached ?? registered[0];
+      assert.deepEqual(registered, cached ? [] : [accessory]);
+      assert.deepEqual(updated, cached ? [accessory] : []);
+      const service = accessory.getService(Service[hapName]);
+      if (cached) assert.equal(service, previous);
+      assert.equal(service.isPrimaryService, true);
+      assert.equal(accessory.getService(Service.Fan), undefined);
+      assert.equal(await service.getCharacteristic(Characteristic.Name).handleGetRequest(), 'Device One');
+      assert.deepEqual(new Set(service.characteristics.map(item => item.UUID)),
+        new Set(['Name', ...names].map(name => Characteristic[name].UUID)));
+      for (const name of names) {
+        const characteristic = service.getCharacteristic(Characteristic[name]);
+        const hapDefinition = new Characteristic[name]();
+        assert.deepEqual(characteristic.props, hapDefinition.props, name);
+        assert.deepEqual(new Set(characteristic.props.perms),
+          new Set(name === 'SlatType' ? ['pr'] : readOnly.has(name) ? ['pr', 'ev'] : ['pr', 'ev', 'pw']), name);
+        const actual = await characteristic.handleGetRequest();
+        assert.ok(Math.abs(actual - samples[name]) < 1e-8, name);
+        if (!readOnly.has(name)) {
+          const next = characteristic.props.validValues?.find(value => value !== samples[name])
+            ?? characteristic.props.minValue;
+          if (next !== samples[name] && characteristic.props.validValues?.length !== 1) {
+            await characteristic.handleSetRequest(next);
+            assert.equal(await characteristic.handleGetRequest(), next, name);
+          }
+        }
+      }
+      const Accessory = api.platformAccessory;
+      cached = Accessory.deserialize(JSON.parse(JSON.stringify(Accessory.serialize(accessory))));
+    }
+  });
+}
+
+const subtypeCases = [
+  ['heat', [1], ['HeatingThresholdTemperature']],
+  ['cool', [2], ['CoolingThresholdTemperature']],
+  ['heatCool', [1, 2], ['HeatingThresholdTemperature', 'CoolingThresholdTemperature']],
+  ['auto', [0, 1, 2], ['HeatingThresholdTemperature', 'CoolingThresholdTemperature']],
+];
+
+for (const [subtype, validValues, thresholds] of subtypeCases) {
+  test(`HeaterCooler ${subtype} exposes only its target modes, thresholds and selected options`, async t => {
+    const required = serviceCases.heaterCooler.required;
+    const getValues = { ...samples, TargetHeaterCoolerState: validValues[0] };
+    class Device {
+      heaterCooler = serviceHandlers([...required, ...serviceCases.heaterCooler.optional,
+        'HeatingThresholdTemperature', 'CoolingThresholdTemperature'], getValues);
+      setup() {}
+    }
+    const { api, registered, errors } = await launchServices(t, [{ heaterCooler: { [subtype]: ['swingMode'] } }], Device);
+    assert.deepEqual(errors, []);
+    const { Characteristic, Service, HAPStatus } = api.hap;
+    const service = registered[0].getService(Service.HeaterCooler);
+    const target = service.getCharacteristic(Characteristic.TargetHeaterCoolerState);
+    assert.deepEqual(target.props.validValues, validValues);
+    assert.ok(validValues.includes(target.value));
+    assert.deepEqual(new Set(service.characteristics.map(item => item.UUID)),
+      new Set(['Name', ...required, ...thresholds, 'SwingMode'].map(name => Characteristic[name].UUID)));
+    for (const mode of validValues) {
+      await target.handleSetRequest(mode);
+      assert.equal(await target.handleGetRequest(), mode);
+    }
+    for (const mode of [0, 1, 2].filter(value => !validValues.includes(value))) {
+      await assert.rejects(target.handleSetRequest(mode, {}), status => status === HAPStatus.INVALID_VALUE_IN_REQUEST);
+    }
+  });
+}
+
+test('narrows a restored HeaterCooler target without warnings or device writes', async t => {
+  const required = serviceCases.heaterCooler.required;
+  class Original {
+    heaterCooler = serviceHandlers([...required, 'HeatingThresholdTemperature', 'CoolingThresholdTemperature'],
+      { ...samples, TargetHeaterCoolerState: 0 });
+    setup() {}
+  }
+  const initial = await launchServices(t, [{ heaterCooler: { auto: [] } }], Original);
+  assert.deepEqual(initial.errors, []);
+  const { Characteristic, Service } = initial.api.hap;
+  const Accessory = initial.api.platformAccessory;
+  const [original] = initial.registered;
+  const readTarget = accessory => accessory.getService(Service.HeaterCooler)
+    .getCharacteristic(Characteristic.TargetHeaterCoolerState);
+  assert.equal(await readTarget(original).handleGetRequest(), 0);
+  const cached = Accessory.deserialize(JSON.parse(JSON.stringify(Accessory.serialize(original))));
+  const service = cached.getService(Service.HeaterCooler);
+  const target = readTarget(cached);
+  const warnings = [];
+  const changes = [];
+  target.on('characteristic-warning', (...args) => warnings.push(args));
+  target.on('change', change => changes.push(change));
+  let writes = 0;
+  class Manual {
+    setup() {}
+    heaterCooler = {
+      ...serviceHandlers([...required, 'HeatingThresholdTemperature', 'CoolingThresholdTemperature']),
+      getTargetHeaterCoolerState: async () => 2,
+      setTargetHeaterCoolerState: async () => { writes++; },
+    };
+  }
+  const narrowed = await launchServices(t, [{ heaterCooler: { heatCool: [] } }], Manual, cached);
+  assert.deepEqual(narrowed.errors, []);
+  assert.deepEqual(narrowed.registered, []);
+  assert.deepEqual(narrowed.updated, [cached]);
+  assert.equal(cached.UUID, original.UUID);
+  assert.equal(cached.getService(Service.HeaterCooler), service);
+  assert.equal(readTarget(cached), target);
+  assert.deepEqual(target.props.validValues, [1, 2]);
+  assert.equal(target.value, 1);
+  assert.deepEqual(warnings, []);
+  assert.deepEqual(changes, []);
+  assert.equal(writes, 0);
+  assert.equal(await target.handleGetRequest(), 2);
+  assert.equal(writes, 0);
+});
+
+test('HeaterCooler advertises cooling only and rejects invalid device values', async t => {
+  class Cooler {
+    heaterCooler = serviceHandlers(
+      [...serviceCases.heaterCooler.required, 'CoolingThresholdTemperature'],
+      { ...samples, TargetHeaterCoolerState: 2, CurrentTemperature: Infinity },
+    );
+    setup() {}
+  }
+  const { api, registered, errors } = await launchServices(t, [
+    { heaterCooler: { cool: [] } },
+  ], Cooler);
+  assert.deepEqual(errors, []);
+  const { Characteristic, Service, HAPStatus } = api.hap;
+  const service = registered[0].getService(Service.HeaterCooler);
+  const target = service.getCharacteristic(Characteristic.TargetHeaterCoolerState);
+  assert.deepEqual(target.props.validValues, [2]);
+  assert.equal(await target.handleGetRequest(), 2);
+  await assert.rejects(service.getCharacteristic(Characteristic.CurrentTemperature).handleGetRequest(),
+    status => status === HAPStatus.SERVICE_COMMUNICATION_FAILURE);
+  assert.match(errors.join('\n'), /Invalid value returned for Current Temperature/);
+});
+
+test('links HeaterCooler directly to declared companions on the same accessory with one setup', async t => {
+  let setups = 0;
+  class Device {
+    heaterCooler = serviceHandlers([...serviceCases.heaterCooler.required, 'HeatingThresholdTemperature']);
+    fanv2 = serviceHandlers(serviceCases.fanv2.required);
+    slat = serviceHandlers(serviceCases.slat.required);
+    setup() { setups++; }
+  }
+  const { api, registered, errors } = await launchServices(t, [
+    { heaterCooler: { heat: [] } }, { slat: [] }, { fanv2: [] },
+  ], Device);
+  assert.deepEqual(errors, []);
+  assert.equal(setups, 1);
+  const [accessory] = registered;
+  const { HeaterCooler, Slats, Fanv2 } = api.hap.Service;
+  const [heater, slat, fan] = [HeaterCooler, Slats, Fanv2].map(type => accessory.getService(type));
+  assert.deepEqual(accessory.services.slice(1), [heater, slat, fan]);
+  assert.deepEqual(heater.linkedServices, [slat, fan]);
+  assert.deepEqual(accessory.services.filter(service => service.isPrimaryService), [heater]);
+});
+
+test('rejects missing selected handlers before changing the accessory cache', async t => {
+  class Device {
+    fanv2 = serviceHandlers(['Active']);
+    setup() {}
+  }
+  const { registered, updated, errors } = await launchServices(t, [{ fanv2: ['rotationSpeed'] }], Device);
+  assert.deepEqual(registered, []);
+  assert.deepEqual(updated, []);
+  assert.match(errors.join('\n'), /Missing handler for fanv2.rotationSpeed/);
 });

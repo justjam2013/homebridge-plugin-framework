@@ -1,72 +1,212 @@
-import { createPlugin, type Switch, type SwitchContext } from './config.generated.js';
-// @ts-expect-error Factory context is internal.
-import type { PlatformContext } from 'homebridge-plugin-framework';
-// @ts-expect-error Lifecycle is internal.
-import type { PlatformLifecycle } from 'homebridge-plugin-framework';
+import { createAccessory, type AccessoryContext, type AccessoryLifecycle } from './config.generated.js';
+import type { SwitchHandlers, SwitchService } from 'homebridge-plugin-framework';
 // @ts-expect-error The former generic plugin definition is gone.
 import type { PluginDefinition } from 'homebridge-plugin-framework';
-// @ts-expect-error Metadata is internal.
-import type { PluginMetadata } from 'homebridge-plugin-framework';
-// @ts-expect-error Module location needs no separately exported type.
-import type { ModuleLocation } from 'homebridge-plugin-framework';
 // @ts-expect-error The platform implementation is internal.
 import { Platform } from 'homebridge-plugin-framework';
 
-class MySwitch implements Switch {
-  public readonly type = 'switch';
-  public setup(context: SwitchContext): void {
+class MySwitch implements AccessoryLifecycle, SwitchService {
+  public setup(context: AccessoryContext): void {
     const id: string = context.config.id;
     // @ts-expect-error Context carries only config.
     context.api;
     // @ts-expect-error Schema-specific fields require narrowing.
     const channel: number = context.config.channel;
+    // @ts-expect-error The config has no implementation selector.
+    context.config.type;
   }
-  public async getOn(): Promise<boolean> { return false; }
-  public async setOn(_value: boolean): Promise<void> {}
+
+  public readonly switch: SwitchHandlers = {
+    getOn: async () => false,
+    setOn: async (_value: boolean) => {},
+  };
 }
 
-const initializer: ReturnType<typeof createPlugin> = createPlugin({ moduleLocation: __filename, accessories: { mySwitch: MySwitch } });
-createPlugin({ moduleLocation: new URL('file:///example/index.js'), accessories: {} });
-// @ts-expect-error The module location is required.
-createPlugin({});
-// @ts-expect-error Consumers cannot provide a platform factory.
-createPlugin({ moduleLocation: __filename, accessories: {}, createPlatform: () => ({}) });
+const registration = { implementation: MySwitch };
+const initializer = createAccessory({ ...registration, services: [{ switch: [] }] });
+// @ts-expect-error The generated module supplies its own location.
+createAccessory({ moduleLocation: __filename, implementation: MySwitch, services: [{ switch: [] }] });
+// @ts-expect-error The declaration is required.
+createAccessory(registration);
+// @ts-expect-error At least one service is required.
+createAccessory({ ...registration, services: [] });
+// @ts-expect-error Lightbulb is outside the service catalog.
+createAccessory({ ...registration, services: [{ lightbulb: [] }] });
+// @ts-expect-error Unknown services cannot be added to a declaration.
+createAccessory({ ...registration, services: [{ switch: [], lightbulb: [] }] });
+// @ts-expect-error No optional characteristics are supported.
+createAccessory({ ...registration, services: [{ switch: ['name'] }] });
+// @ts-expect-error Switch declarations cannot be repeated.
+createAccessory({ ...registration, services: [{ switch: [] }, { switch: [] }] });
 // @ts-expect-error Consumers cannot supply a config type.
-createPlugin<{ enabled: boolean }>({ moduleLocation: __filename, accessories: { mySwitch: MySwitch } });
+createAccessory<{ enabled: boolean }>({ ...registration, services: [{ switch: [] }] });
+// @ts-expect-error Consumers cannot supply an alternative platform factory.
+createAccessory({ ...registration, services: [{ switch: [] }], createPlatform: () => ({}) });
 // @ts-expect-error The initializer does not expose the Homebridge API.
 initializer.api;
-// @ts-expect-error The initializer does not expose the Homebridge logger.
-initializer.log;
-// @ts-expect-error The initializer does not expose a platform object.
-initializer.platform;
 
-class WrongType {
-  public readonly type = 'mySwitch';
-  public setup = MySwitch.prototype.setup;
-  public getOn = MySwitch.prototype.getOn;
-  public setOn = MySwitch.prototype.setOn;
-}
-class MissingMethods { public readonly type = 'switch'; }
 class NeedsArgument extends MySwitch {
   constructor(_required: string) { super(); }
 }
-// @ts-expect-error Only the HAP Switch discriminator is supported.
-createPlugin({ moduleLocation: __filename, accessories: { wrong: WrongType } });
-// @ts-expect-error Switch behavior must be complete.
-createPlugin({ moduleLocation: __filename, accessories: { missing: MissingMethods } });
 // @ts-expect-error The framework constructs the implementation without arguments.
-createPlugin({ moduleLocation: __filename, accessories: { required: NeedsArgument } });
-// @ts-expect-error The registration map is required.
-createPlugin({ moduleLocation: __filename });
+createAccessory({ implementation: NeedsArgument, services: [{ switch: [] }] });
 
 class NarrowContext extends MySwitch {
-  public override setup(_context: SwitchContext & { config: { channel: number } }): void {}
+  public override setup(_context: AccessoryContext & { config: { channel: number } }): void {}
 }
-// @ts-expect-error Registration cannot assume fields absent from the schema.
-createPlugin({ moduleLocation: __filename, accessories: { narrow: NarrowContext } });
+// @ts-expect-error Setup cannot assume fields absent from the schema.
+createAccessory({ implementation: NarrowContext, services: [{ switch: [] }] });
 
-class NarrowSet extends MySwitch {
-  public override async setOn(_value: true): Promise<void> {}
+class LifecycleOnly { public setup(): void {} }
+// @ts-expect-error The service declaration requires a Switch handler object.
+createAccessory({ implementation: LifecycleOnly, services: [{ switch: [] }] });
+class MissingHandler extends LifecycleOnly {
+  public readonly switch = { getOn: async () => false };
 }
-// @ts-expect-error The implementation must support both boolean values.
-createPlugin({ moduleLocation: __filename, accessories: { narrow: NarrowSet } });
+// @ts-expect-error The Switch handler object requires setOn.
+createAccessory({ implementation: MissingHandler, services: [{ switch: [] }] });
+class WrongGet extends LifecycleOnly {
+  public readonly switch = { getOn: async () => 'off', setOn: async (_value: boolean) => {} };
+}
+// @ts-expect-error getOn must resolve to a boolean.
+createAccessory({ implementation: WrongGet, services: [{ switch: [] }] });
+class NarrowSet extends LifecycleOnly {
+  public readonly switch = { getOn: async () => false, setOn: async (_value: true) => {} };
+}
+// @ts-expect-error setOn must accept both boolean values.
+createAccessory({ implementation: NarrowSet, services: [{ switch: [] }] });
+
+import type { Fanv2Handlers, HeaterCoolerHandlers, HeaterCoolerService, SlatHandlers } from 'homebridge-plugin-framework';
+
+class FanAndSlat extends LifecycleOnly {
+  public readonly fanv2: Fanv2Handlers<'currentFanState' | 'rotationDirection'> = {
+    getActive: async () => 1,
+    setActive: async (_value) => {},
+    getCurrentFanState: async () => 2,
+    getRotationDirection: async () => 0,
+    setRotationDirection: async (_value) => {},
+  };
+
+  public readonly slat: SlatHandlers<'targetTiltAngle'> = {
+    getCurrentSlatState: async () => 0,
+    getSlatType: async () => 1,
+    getTargetTiltAngle: async () => 45,
+    setTargetTiltAngle: async (_value) => {},
+  };
+}
+
+class Heater extends FanAndSlat implements HeaterCoolerService<'heat'> {
+  public readonly heaterCooler: HeaterCoolerService<'heat'>['heaterCooler'] = {
+    getActive: async () => 1,
+    setActive: async (_value) => {},
+    getCurrentHeaterCoolerState: async () => 2,
+    getTargetHeaterCoolerState: async () => 1,
+    setTargetHeaterCoolerState: async (_value) => {},
+    getCurrentTemperature: async () => 21,
+    getHeatingThresholdTemperature: async () => 20,
+    setHeatingThresholdTemperature: async (_value) => {},
+  };
+}
+
+createAccessory({ implementation: FanAndSlat, services: [{ fanv2: [] }] });
+createAccessory({ implementation: FanAndSlat, services: [{ slat: ['targetTiltAngle'] }] });
+createAccessory({
+  implementation: Heater,
+  services: [{ heaterCooler: { heat: [] } }, { slat: [] }, { fanv2: ['currentFanState'] }],
+});
+createAccessory({
+  implementation: Heater,
+  services: [{ heaterCooler: { heat: [] } }, { fanv2: [] }, { slat: [] }],
+});
+
+// @ts-expect-error HeaterCooler requires a subtype.
+createAccessory({ implementation: Heater, services: [{ heaterCooler: {} }] });
+// @ts-expect-error Unknown subtype.
+createAccessory({ implementation: Heater, services: [{ heaterCooler: { warm: [] } }] });
+// @ts-expect-error Multiple subtypes are invalid.
+createAccessory({ implementation: Heater, services: [{ heaterCooler: { heat: [], cool: [] } }] });
+// @ts-expect-error Thresholds are supplied by the subtype.
+createAccessory({ implementation: Heater, services: [{ heaterCooler: { heat: ['heatingThresholdTemperature'] } }] });
+// @ts-expect-error Selected optional characteristics need handlers.
+createAccessory({ implementation: Heater, services: [{ heaterCooler: { heat: ['rotationSpeed'] } }] });
+// @ts-expect-error Fanv2 rotation speed was selected and its handlers are missing.
+createAccessory({ implementation: FanAndSlat, services: [{ fanv2: ['rotationSpeed'] }] });
+// @ts-expect-error Current temperature belongs to another service.
+createAccessory({ implementation: FanAndSlat, services: [{ fanv2: ['currentTemperature'] }] });
+// @ts-expect-error Slat cannot act as the primary of this composition.
+createAccessory({ implementation: FanAndSlat, services: [{ slat: [] }, { fanv2: [] }] });
+// @ts-expect-error Name is managed by the framework.
+createAccessory({ implementation: FanAndSlat, services: [{ slat: ['name'] }] });
+// @ts-expect-error Legacy Fan is unavailable.
+createAccessory({ implementation: FanAndSlat, services: [{ fan: [] }] });
+// @ts-expect-error A heating-only device accepts only Heat.
+new Heater().heaterCooler.setTargetHeaterCoolerState(0);
+// @ts-expect-error Current fan state is read-only.
+new FanAndSlat().fanv2.setCurrentFanState(1);
+// @ts-expect-error Slat type is read-only.
+new FanAndSlat().slat.setSlatType(0);
+// @ts-expect-error Unselected optional characteristics are absent from the contract.
+new FanAndSlat().slat.getSwingMode();
+
+const missingWrites = {
+  ...new FanAndSlat().fanv2,
+  getRotationSpeed: async () => 50,
+};
+class MissingFanWrite extends LifecycleOnly { public readonly fanv2 = missingWrites; }
+// @ts-expect-error Selecting a writable characteristic requires its setter as well.
+createAccessory({ implementation: MissingFanWrite, services: [{ fanv2: ['rotationSpeed'] }] });
+
+const heat = new Heater().heaterCooler;
+const cool: HeaterCoolerHandlers<'cool'> = {
+  ...heat,
+  getTargetHeaterCoolerState: async () => 2,
+  setTargetHeaterCoolerState: async (_value) => {},
+  getCoolingThresholdTemperature: async () => 26,
+  setCoolingThresholdTemperature: async (_value) => {},
+};
+class Cooler extends LifecycleOnly { public readonly heaterCooler = cool; }
+class HeatCool extends LifecycleOnly {
+  public readonly heaterCooler: HeaterCoolerHandlers<'heatCool'> = {
+    ...heat, ...cool,
+    getTargetHeaterCoolerState: async () => 1,
+    setTargetHeaterCoolerState: async (_value) => {},
+  };
+}
+class Auto extends LifecycleOnly {
+  public readonly heaterCooler: HeaterCoolerHandlers<'auto'> = {
+    ...new HeatCool().heaterCooler,
+    getTargetHeaterCoolerState: async () => 0,
+    setTargetHeaterCoolerState: async (_value) => {},
+  };
+}
+createAccessory({ implementation: Cooler, services: [{ heaterCooler: { cool: [] } }] });
+createAccessory({ implementation: HeatCool, services: [{ heaterCooler: { heatCool: [] } }] });
+createAccessory({ implementation: Auto, services: [{ heaterCooler: { auto: [] } }] });
+cool.setTargetHeaterCoolerState(2);
+// @ts-expect-error Cool only.
+cool.setTargetHeaterCoolerState(1);
+new HeatCool().heaterCooler.setTargetHeaterCoolerState(2);
+// @ts-expect-error Manual heating and cooling does not support Auto.
+new HeatCool().heaterCooler.setTargetHeaterCoolerState(0);
+new Auto().heaterCooler.setTargetHeaterCoolerState(0);
+new Auto().heaterCooler.setTargetHeaterCoolerState(1);
+new Auto().heaterCooler.setTargetHeaterCoolerState(2);
+// @ts-expect-error Auto can return Auto, which a manual heater/cooler cannot.
+createAccessory({ implementation: Auto, services: [{ heaterCooler: { heatCool: [] } }] });
+
+const { getHeatingThresholdTemperature, ...withoutHeatingGet } = heat;
+const { setCoolingThresholdTemperature, ...withoutCoolingSet } = cool;
+class MissingHeat extends LifecycleOnly { public readonly heaterCooler = withoutHeatingGet; }
+class MissingCool extends LifecycleOnly { public readonly heaterCooler = withoutCoolingSet; }
+const { getCoolingThresholdTemperature, ...withoutCoolingGet } = new HeatCool().heaterCooler;
+const { setHeatingThresholdTemperature, ...withoutHeatingSet } = new Auto().heaterCooler;
+class MissingHeatCool extends LifecycleOnly { public readonly heaterCooler = withoutCoolingGet; }
+class MissingAuto extends LifecycleOnly { public readonly heaterCooler = withoutHeatingSet; }
+// @ts-expect-error Heat needs the heating getter.
+createAccessory({ implementation: MissingHeat, services: [{ heaterCooler: { heat: [] } }] });
+// @ts-expect-error Cool needs the cooling setter.
+createAccessory({ implementation: MissingCool, services: [{ heaterCooler: { cool: [] } }] });
+// @ts-expect-error HeatCool needs the cooling getter.
+createAccessory({ implementation: MissingHeatCool, services: [{ heaterCooler: { heatCool: [] } }] });
+// @ts-expect-error Auto needs the heating setter.
+createAccessory({ implementation: MissingAuto, services: [{ heaterCooler: { auto: [] } }] });

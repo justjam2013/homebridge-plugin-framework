@@ -36,7 +36,7 @@ createAccessory({ ...registration, services: [{ lightbulb: [] }] });
 createAccessory({ ...registration, services: [{ switch: [], lightbulb: [] }] });
 // @ts-expect-error No optional characteristics are supported.
 createAccessory({ ...registration, services: [{ switch: ['name'] }] });
-// @ts-expect-error Switch declarations cannot be repeated.
+// @ts-expect-error Repeated Switch declarations require numbered handlers.
 createAccessory({ ...registration, services: [{ switch: [] }, { switch: [] }] });
 // @ts-expect-error Consumers cannot supply a config type.
 createAccessory<{ enabled: boolean }>({ ...registration, services: [{ switch: [] }] });
@@ -133,7 +133,6 @@ createAccessory({ implementation: Heater, services: [{ heaterCooler: { heat: ['r
 createAccessory({ implementation: FanAndSlat, services: [{ fanv2: ['rotationSpeed'] }] });
 // @ts-expect-error Current temperature belongs to another service.
 createAccessory({ implementation: FanAndSlat, services: [{ fanv2: ['currentTemperature'] }] });
-// @ts-expect-error Slat cannot act as the primary of this composition.
 createAccessory({ implementation: FanAndSlat, services: [{ slat: [] }, { fanv2: [] }] });
 // @ts-expect-error Name is managed by the framework.
 createAccessory({ implementation: FanAndSlat, services: [{ slat: ['name'] }] });
@@ -246,3 +245,34 @@ const switchUpdates = createServiceHandlers([{ switch: [] }], 'switch', new MySw
 switchUpdates.updateOn(true);
 // @ts-expect-error Switch updates accept booleans.
 switchUpdates.updateOn(1);
+
+const repeated = [
+  { heaterCooler: { heat: [] } }, { switch: [] }, { fanv2: ['rotationSpeed'] },
+  { switch: [] }, { fanv2: ['currentFanState'] }, { slat: [] },
+] as const;
+
+const fan1 = createServiceHandlers(repeated, 'fanv21', {
+  getActive: async () => 0, setActive: async () => {},
+  getRotationSpeed: async () => 25, setRotationSpeed: async () => {},
+});
+const fan2 = createServiceHandlers(repeated, 'fanv22', {
+  getActive: async () => 0, setActive: async () => {}, getCurrentFanState: async () => 1,
+});
+fan1.updateRotationSpeed(30);
+fan2.updateCurrentFanState(2);
+// @ts-expect-error The first fan does not select currentFanState.
+fan1.updateCurrentFanState(1);
+// @ts-expect-error The second fan does not select rotationSpeed.
+fan2.getRotationSpeed();
+// @ts-expect-error The second fan selects a read-only characteristic.
+fan2.setCurrentFanState(1);
+// @ts-expect-error Numbered instances cannot be addressed by the base key.
+createServiceHandlers(repeated, 'fanv2', fan1);
+// @ts-expect-error An undeclared ordinal is rejected.
+createServiceHandlers(repeated, 'switch3', new MySwitch().switch);
+// @ts-expect-error Instance-specific required methods cannot be substituted.
+createServiceHandlers(repeated, 'fanv22', fan1);
+createServiceHandlers([{ heaterCooler: { heat: [] } }, { switch: [] }], 'switch', new MySwitch().switch);
+
+const switchFirst = [{ switch: [] }, { heaterCooler: { heat: [] } }, { switch: [] }] as const;
+createServiceHandlers(switchFirst, 'switch1', new MySwitch().switch);

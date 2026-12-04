@@ -137,14 +137,9 @@ type Declaration<K extends ServiceKey> = {
   readonly [Key in K]: Key extends 'heaterCooler' ? HeaterCoolerSelection : readonly ServiceOptional<Key>[];
 } & { readonly [Key in Exclude<ServiceKey, K>]?: never };
 
-type CompanionDeclarations<K extends ServiceKey> =
-  [K] extends [never] ? readonly [] : readonly [] | {
-    [Key in K]: readonly [Declaration<Key>, ...CompanionDeclarations<Exclude<K, Key>>];
-  }[K];
+type ServiceEntry = { [K in ServiceKey]: Declaration<K> }[ServiceKey];
 
-export type Services = {
-  [K in ServiceKey]: readonly [Declaration<K>, ...CompanionDeclarations<Catalog[K]['companions'][number]>];
-}[ServiceKey];
+export type Services = readonly [ServiceEntry, ...ServiceEntry[]];
 
 type HeaterCoolerContract<Selection> = Selection extends HeaterCoolerSelection ? {
   [Subtype in HeaterCoolerSubtype]: Selection extends { readonly [Key in Subtype]: readonly HeaterCoolerOptional[] }
@@ -155,12 +150,31 @@ type DeclaredServiceHandlers<K extends ServiceKey, Selection> = K extends 'heate
   ? HeaterCoolerContract<Selection>
   : Selection extends readonly ServiceOptional<K>[] ? ServiceHandlers<K, Selection[number]> : never;
 
-type SelectedEntry<S extends Services, K extends ServiceKey> =
-  Extract<S[number], { readonly [Key in K]: unknown }>;
+type EntryKey<Entry> = {
+  [K in ServiceKey]: Entry extends { readonly [Key in K]: unknown } ? K : never;
+}[ServiceKey];
+
+type AppendOccurrence<Seen, K extends ServiceKey> =
+  [...(K extends keyof Seen ? Seen[K] extends unknown[] ? Seen[K] : [] : []), unknown];
+
+type InstanceKey<K extends ServiceKey, Ordinal extends number = 0> =
+  Ordinal extends 0 ? K : `${K}${Ordinal}`;
+
+type InstanceHandlers<
+  Remaining extends readonly unknown[],
+  Seen = {},
+> = Remaining extends readonly [infer Entry, ...infer Rest]
+  ? {
+    readonly [K in EntryKey<Entry> as InstanceKey<K,
+      K extends EntryKey<Rest[number]> | keyof Seen ? AppendOccurrence<Seen, K>['length'] & number : 0>]:
+      DeclaredServiceHandlers<K, Entry[K & keyof Entry]>;
+  } & InstanceHandlers<Rest, {
+    [K in keyof Seen | EntryKey<Entry>]: K extends EntryKey<Entry> ? AppendOccurrence<Seen, K> : Seen[K & keyof Seen];
+  }>
+  : {};
 
 export type DeclaredHandlers<S extends Services> = {
-  readonly [K in ServiceKey as SelectedEntry<S, K> extends never ? never : K]:
-    DeclaredServiceHandlers<K, SelectedEntry<S, K>[K]>;
+  [K in keyof InstanceHandlers<S>]: InstanceHandlers<S>[K];
 };
 
 type UnknownKeys<Entry> = Entry extends unknown ? Exclude<keyof Entry, ServiceKey> : never;
@@ -172,6 +186,8 @@ export type CheckServices<S extends Services> =
 
 export type ServiceDeclaration = {
   readonly key: ServiceKey;
+  readonly instanceKey: InstanceKey<ServiceKey, number> | ServiceKey;
+  readonly hapSubtype?: string;
   readonly characteristics: readonly CharacteristicKey[];
   readonly optional: readonly CharacteristicKey[];
   readonly subtype?: string;
@@ -183,19 +199,15 @@ export function parseServices(raw: unknown): ServiceDeclaration[] {
   if (!Array.isArray(raw) || raw.length === 0) {
     throw new Error('Expected at least one service declaration');
   }
-  const seen = new Set<ServiceKey>();
-  return Array.from(raw, (declaration: unknown, index): ServiceDeclaration => {
+  const counts = new Map<ServiceKey, number>();
+  const parsed = Array.from(raw, (declaration: unknown) => {
     const keys = isObject(declaration) ? Reflect.ownKeys(declaration) : [];
     if (keys.length !== 1 || typeof keys[0] !== 'string' || !Object.hasOwn(serviceCatalog, keys[0]) || !isObject(declaration)) {
       throw new Error('Expected exactly one supported service per declaration');
     }
     const key = keys[0] as ServiceKey;
     const spec = serviceCatalog[key];
-    const primary = seen.values().next().value;
-    if (seen.has(key) || (primary !== undefined && !(serviceCatalog[primary].companions as readonly ServiceKey[]).includes(key))) {
-      throw new Error(`Invalid companion service ${key} at position ${index + 1}`);
-    }
-    seen.add(key);
+    counts.set(key, (counts.get(key) ?? 0) + 1);
     let optional = declaration[key];
     let subtype;
     let subtypeName: string | undefined;
@@ -222,6 +234,15 @@ export function parseServices(raw: unknown): ServiceDeclaration[] {
       key, characteristics, optional: selectedOptional, subtype: subtypeName, targetModes: subtype?.targetModes,
       subtypeDefaults: subtype && { targetHeaterCoolerState: subtype.targetModes[0] },
     };
+  });
+  const ordinals = new Map<ServiceKey, number>();
+  return parsed.map(declaration => {
+    const { key } = declaration;
+    const repeated = (counts.get(key) ?? 0) > 1;
+    const ordinal = (ordinals.get(key) ?? 0) + 1;
+    ordinals.set(key, ordinal);
+    const hapSubtype = repeated ? `${key}${ordinal}` as const : undefined;
+    return { ...declaration, instanceKey: hapSubtype ?? key, hapSubtype };
   });
 }
 

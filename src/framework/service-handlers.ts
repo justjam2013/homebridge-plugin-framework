@@ -28,7 +28,7 @@ export function createServiceHandlers<
   key: Key,
   handlers: DeclaredHandlers<NoInfer<Selection>>[NoInfer<Key>],
 ): DeclaredServiceUpdates<Selection>[Key] {
-  const declaration: ServiceDeclaration | undefined = parseServices(services).find(entry => entry.key === key);
+  const declaration: ServiceDeclaration | undefined = parseServices(services).find(entry => entry.instanceKey === key);
   if (declaration === undefined) {
     throw new Error(`Undeclared service ${String(key)}`);
   }
@@ -60,13 +60,13 @@ export function planServiceUpdates(
     return undefined;
   }
   const selected: ServiceDeclaration = binding.declaration;
-  if (selected.key !== declaration.key || selected.subtype !== declaration.subtype
+  if (selected.instanceKey !== declaration.instanceKey || selected.subtype !== declaration.subtype
     || selected.optional.length !== declaration.optional.length
     || selected.optional.some(key => !declaration.optional.includes(key))) {
-    throw new Error(`Factory selection does not match declared service ${declaration.key}`);
+    throw new Error(`Factory selection does not match declared service ${declaration.instanceKey}`);
   }
   if (binding.claimed) {
-    throw new Error(`Factory handlers for ${declaration.key} must be created per accessory instance`);
+    throw new Error(`Factory handlers for ${declaration.instanceKey} must be created per accessory instance`);
   }
   binding.claimed = true;
   claimed.add(binding);

@@ -441,6 +441,8 @@ test('the framework entry point exposes the initializer factory and immutable ca
   assert.equal(characteristicHandlerSuffix('rotationSpeed'), 'RotationSpeed');
   assert.deepEqual(parseServices([{ heaterCooler: { cool: ['swingMode'] } }])[0], {
     key: 'heaterCooler',
+    instanceKey: 'heaterCooler',
+    hapSubtype: undefined,
     characteristics: ['active', 'currentHeaterCoolerState', 'targetHeaterCoolerState', 'currentTemperature',
       'coolingThresholdTemperature', 'swingMode'],
     optional: ['swingMode'],
@@ -467,13 +469,13 @@ test('characteristic catalog defaults and writability match Homebridge HAP', asy
 test('rejects unsupported service declarations passed by JavaScript callers', (t) => {
   const { moduleLocation } = consumerFixture(t);
   for (const services of [[], [{ lightbulb: [] }], [{ switch: [], lightbulb: [] }],
-    [{ switch: ['name'] }], [{ switch: [] }, { switch: [] }],
+    [{ switch: ['name'] }],
     [{ heaterCooler: ['rotationSpeed'] }], [{ heaterCooler: {} }],
     [{ heaterCooler: { warm: [] } }], [{ heaterCooler: { heat: [], cool: [] } }],
     [{ heaterCooler: { heat: [], cool: undefined } }], [{ heaterCooler: { heat: ['heatingThresholdTemperature'] } }],
     [{ heaterCooler: { cool: ['rotationSpeed', 'rotationSpeed'] } }], [{ heaterCooler: { auto: ['currentTemperature'] } }], [{ slat: ['swingMode', 'swingMode'] }],
-    [{ fanv2: [] }, { slat: [] }], [{ fan: [] }]]) {
-    assert.throws(() => createPlugin({ moduleLocation, services }), /service declaration|supported service|optional characteristics|companion service|supported HeaterCooler subtype/);
+    [{ fan: [] }]]) {
+    assert.throws(() => createPlugin({ moduleLocation, services }), /service declaration|supported service|optional characteristics|supported HeaterCooler subtype/);
   }
 });
 
@@ -1054,19 +1056,53 @@ test('links HeaterCooler directly to declared companions on the same accessory w
     heaterCooler = serviceHandlers([...serviceCases.heaterCooler.required, 'HeatingThresholdTemperature']);
     fanv2 = serviceHandlers(serviceCases.fanv2.required);
     slat = serviceHandlers(serviceCases.slat.required);
+    switch = serviceHandlers(['On'], { On: false });
     setup() { setups++; }
   }
   const { api, registered, errors } = await launchServices(t, [
-    { heaterCooler: { heat: [] } }, { slat: [] }, { fanv2: [] },
+    { fanv2: [] }, { heaterCooler: { heat: [] } }, { slat: [] }, { switch: [] },
   ], Device);
   assert.deepEqual(errors, []);
   assert.equal(setups, 1);
   const [accessory] = registered;
   const { HeaterCooler, Slats, Fanv2 } = api.hap.Service;
   const [heater, slat, fan] = [HeaterCooler, Slats, Fanv2].map(type => accessory.getService(type));
-  assert.deepEqual(accessory.services.slice(1), [heater, slat, fan]);
-  assert.deepEqual(heater.linkedServices, [slat, fan]);
+  const independent = accessory.getService(api.hap.Service.Switch);
+  assert.deepEqual(accessory.services.slice(1), [fan, heater, slat, independent]);
+  assert.deepEqual(independent.linkedServices, []);
+  assert.deepEqual(fan.linkedServices, []);
+  assert.deepEqual(heater.linkedServices, [fan, slat]);
   assert.deepEqual(accessory.services.filter(service => service.isPrimaryService), [heater]);
+});
+
+test('links companions to the first eligible parent and repairs stale cached links', async t => {
+  const required = [...serviceCases.heaterCooler.required, 'HeatingThresholdTemperature'];
+  const services = [{ fanv2: [] }, { heaterCooler: { heat: [] } }, { heaterCooler: { heat: [] } }];
+  class Device {
+    fanv2 = serviceHandlers(serviceCases.fanv2.required);
+    heaterCooler1 = serviceHandlers(required);
+    heaterCooler2 = serviceHandlers(required);
+    setup() {}
+  }
+  const { registered, errors } = await launchServices(t, services, Device);
+  assert.deepEqual(errors, []);
+  const [accessory] = registered;
+  const [, fan, first, second] = accessory.services;
+  assert.deepEqual(accessory.services.filter(service => service.isPrimaryService), [first]);
+  assert.deepEqual(first.linkedServices, [fan]);
+  assert.deepEqual(second.linkedServices, []);
+
+  first.removeLinkedService(fan);
+  second.addLinkedService(fan);
+  fan.setPrimaryService(true);
+  const restart = await launchServices(t, services, Device, accessory);
+  assert.deepEqual(restart.errors, []);
+  assert.deepEqual(restart.registered, []);
+  assert.deepEqual(restart.updated, [accessory]);
+  assert.deepEqual(first.linkedServices, [fan]);
+  assert.deepEqual(second.linkedServices, []);
+  assert.deepEqual(accessory.services.filter(service => service.isPrimaryService), [first]);
+  assert.deepEqual(accessory.services.slice(1), [fan, first, second]);
 });
 
 test('rejects missing selected handlers before changing the accessory cache', async t => {
@@ -1206,4 +1242,82 @@ test('a retired Switch handler never publishes again or binds to another accesso
   assert.match(second.errors[0], /must be created per accessory instance/);
   handlers.updateOn(false);
   assert.equal(on.value, true);
+});
+
+test('binds and restores interleaved repeated services by instance, with independent updates', async t => {
+  const services = [
+    { heaterCooler: { heat: [] } }, { switch: [] }, { fanv2: ['rotationSpeed'] },
+    { slat: [] }, { switch: [] }, { fanv2: ['currentFanState'] },
+  ];
+  let device;
+  let writes = 0;
+  function makeSwitch() {
+    let on = false;
+    return { getOn: async () => on, setOn: async value => { writes++; on = value; } };
+  }
+  class Device {
+    heaterCooler = serviceHandlers([...serviceCases.heaterCooler.required, 'HeatingThresholdTemperature']);
+    slat = serviceHandlers(serviceCases.slat.required);
+    switch1 = createServiceHandlers(services, 'switch1', makeSwitch());
+    switch2 = createServiceHandlers(services, 'switch2', makeSwitch());
+    fanv21 = createServiceHandlers(services, 'fanv21', serviceHandlers(['Active', 'RotationSpeed']));
+    fanv22 = createServiceHandlers(services, 'fanv22', serviceHandlers(['Active', 'CurrentFanState']));
+    setup() { device = this; }
+  }
+
+  const { api, registered, errors } = await launchServices(t, services, Device);
+  assert.deepEqual(errors, []);
+  const [accessory] = registered;
+  const [heater, first, fan1, slat, second, fan2] = accessory.services.slice(1);
+  assert.deepEqual(accessory.services.slice(1).map(service => service.subtype),
+    [undefined, 'switch1', 'fanv21', undefined, 'switch2', 'fanv22']);
+  assert.deepEqual(accessory.services.filter(service => service.isPrimaryService), [heater]);
+  assert.deepEqual(heater.linkedServices, [fan1, slat, fan2]);
+  const { Characteristic } = api.hap;
+  assert.equal(fan1.testCharacteristic(Characteristic.CurrentFanState), false);
+  assert.equal(fan2.testCharacteristic(Characteristic.RotationSpeed), false);
+  const on1 = first.getCharacteristic(Characteristic.On);
+  const on2 = second.getCharacteristic(Characteristic.On);
+  device.switch2.updateOn(true);
+  assert.equal(on1.value, false);
+  assert.equal(on2.value, true);
+  assert.equal(writes, 0);
+  assert.equal(await on2.handleGetRequest(), false);
+  await on1.handleSetRequest(true);
+  assert.equal(await on1.handleGetRequest(), true);
+  assert.equal(await on2.handleGetRequest(), false);
+  assert.equal(writes, 1);
+  device.fanv21.updateRotationSpeed(45);
+  device.fanv22.updateCurrentFanState(2);
+  assert.equal(fan1.getCharacteristic(Characteristic.RotationSpeed).value, 45);
+  assert.equal(fan2.getCharacteristic(Characteristic.CurrentFanState).value, 2);
+
+  const Type = api.platformAccessory;
+  const restored = Type.deserialize(JSON.parse(JSON.stringify(Type.serialize(accessory))));
+  assert.equal(restored.UUID, accessory.UUID);
+  const cachedServices = [...restored.services];
+  const restart = await launchServices(t, services, Device, restored);
+  assert.deepEqual(restart.errors, []);
+  assert.deepEqual(restart.registered, []);
+  assert.deepEqual(restart.updated, []);
+  restored.services.forEach((service, index) => assert.equal(service, cachedServices[index]));
+  const restoredOn2 = restored.services[5].getCharacteristic(Characteristic.On);
+  device.switch2.updateOn(true);
+  assert.equal(restoredOn2.value, true);
+
+  const switchFirst = [services[1], services[0], ...services.slice(2)];
+  const reordered = await launchServices(t, switchFirst, Device);
+  assert.deepEqual(reordered.errors, []);
+  const [primary] = reordered.registered[0].services.filter(service => service.isPrimaryService);
+  assert.equal(primary.subtype, 'switch1');
+  assert.deepEqual(primary.linkedServices, []);
+  const [, , reorderedHeater, reorderedFan1, reorderedSlat, , reorderedFan2] = reordered.registered[0].services;
+  assert.deepEqual(reorderedHeater.linkedServices, [reorderedFan1, reorderedSlat, reorderedFan2]);
+
+  class Swapped extends Device {
+    switch1 = createServiceHandlers(services, 'switch2', makeSwitch());
+  }
+  const mismatched = await launchServices(t, services, Swapped);
+  assert.deepEqual(mismatched.registered, []);
+  assert.match(mismatched.errors.join('\n'), /Factory selection does not match declared service switch1/);
 });

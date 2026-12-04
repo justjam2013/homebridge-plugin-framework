@@ -19,10 +19,12 @@ export function prepareServices(hap: HAP, accessory: PlatformAccessory, declarat
   return declarations.map(declaration => {
     const Type = serviceType(hap, declaration.key);
     const existing = accessory.services.filter(service => service.UUID === Type.UUID);
-    if (existing.length > 1) {
+    const matching = declaration.hapSubtype === undefined
+      ? existing : existing.filter(service => service.subtype === declaration.hapSubtype);
+    if (matching.length > 1) {
       throw new Error(`Multiple cached ${Type.name} services for accessory ${JSON.stringify(id)}`);
     }
-    return { declaration, Type, existing: existing[0] as HAPService | undefined };
+    return { declaration, Type, existing: matching[0] as HAPService | undefined };
   });
 }
 
@@ -52,10 +54,10 @@ function normalizeTargetCache(characteristic: HAPCharacteristic, modes: readonly
 
 export function planBindings(hap: HAP, services: ReturnType<typeof prepareServices>, implementation: object, name: string, claimed: Set<UpdateBinding>) {
   return services.map(({ declaration, Type, existing }) => {
-    const standard = new Type(name);
-    const handlers: unknown = Reflect.get(implementation, declaration.key);
+    const standard = new Type(name, declaration.hapSubtype);
+    const handlers: unknown = Reflect.get(implementation, declaration.instanceKey);
     if (!isObject(handlers)) {
-      throw new Error(`Missing ${declaration.key} handler object`);
+      throw new Error(`Missing ${declaration.instanceKey} handler object`);
     }
     const publishers = planServiceUpdates(handlers, declaration, claimed);
     const bindings = declaration.characteristics.map(key => {
@@ -70,7 +72,7 @@ export function planBindings(hap: HAP, services: ReturnType<typeof prepareServic
       const writes = characteristic.props.perms.includes(hap.Perms.PAIRED_WRITE);
       const set: unknown = writes ? handlers[`set${suffix}`] : undefined;
       if (typeof get !== 'function' || (writes && typeof set !== 'function')) {
-        throw new Error(`Missing handler for ${declaration.key}.${key}`);
+        throw new Error(`Missing handler for ${declaration.instanceKey}.${key}`);
       }
       return { key, characteristic, targetModes: key === 'targetHeaterCoolerState' ? declaration.targetModes : undefined, get: get.bind(handlers), set: typeof set === 'function' ? set.bind(handlers) : undefined };
     });
@@ -89,10 +91,20 @@ export function bindServices(
   signal: AbortSignal,
   connect: (() => void)[],
 ): boolean {
+  const parents = new Map<ServiceKey, number>();
+  for (const [index, { key }] of plan.entries()) {
+    for (const companion of serviceCatalog[key].companions) {
+      if (!parents.has(companion)) {
+        parents.set(companion, index);
+      }
+    }
+  }
+  const primaryIndex = plan.findIndex(({ key }) => !parents.has(key));
+
   let changed = false;
   const bound = plan.map(({ standard, existing, bindings, publishers, key }, index) => {
     const service = existing ?? accessory.addService(standard);
-    const primary = index === 0;
+    const primary = index === primaryIndex;
     if (existing === undefined || service.isPrimaryService !== primary) {
       service.setPrimaryService(primary);
       changed = true;
@@ -175,7 +187,6 @@ export function bindServices(
     return service;
   });
 
-  const [primary, ...companions] = bound;
   const declared = new Set(bound);
   // Clean up catalog services left by an earlier declaration on this owned accessory.
   const knownUUIDs = new Set((Object.keys(serviceCatalog) as ServiceKey[]).map(key => serviceType(hap, key).UUID));
@@ -190,9 +201,17 @@ export function bindServices(
       changed = true;
     }
   }
-  for (const companion of companions) {
-    if (!primary.linkedServices.includes(companion)) {
-      primary.addLinkedService(companion);
+  for (const [index, companion] of bound.entries()) {
+    const parentIndex = parents.get(plan[index].key);
+    const parent = parentIndex === undefined ? undefined : bound[parentIndex];
+    for (const service of bound) {
+      if (service !== parent && service.linkedServices.includes(companion)) {
+        service.removeLinkedService(companion);
+        changed = true;
+      }
+    }
+    if (parent && !parent.linkedServices.includes(companion)) {
+      parent.addLinkedService(companion);
       changed = true;
     }
   }

@@ -33,7 +33,7 @@ export = createAccessory({ implementation: MySwitch, services: [{ switch: [] }] 
 
 The generated module exports the schema-bound `createAccessory`, `Config`, `AccessoryConfig`, `AccessoryContext`, and `AccessoryLifecycle`. The generated module supplies its own file location when resolving the plugin package and schema. It uses the nearest package type for `.ts` output, with `.cts` and `.mts` selecting CommonJS and ESM explicitly. Use one no-argument implementation class per plugin. The framework constructs a separate instance for each configured device and awaits its `setup({ config })` once before binding characteristic handlers. The setup context contains the validated device configuration with schema defaults applied.
 
-The first declared service is primary. This release supports the ordered tuple `[{ switch: [] }]`. The framework binds the required `On` characteristic automatically. The empty array selects zero optional characteristics.
+A standalone Switch is primary. Declare it with `[{ switch: [] }]`. The framework binds the required `On` characteristic automatically. The empty array selects zero optional characteristics.
 
 ## Migrating configuration
 
@@ -84,9 +84,8 @@ checks that the other services and the second accessory retain their values.
 ## HeaterCooler, Fanv2 and Slat services
 
 Use the same generated `createAccessory` and one implementation class. Each service
-has a handler object named for its declaration key. The first declaration is the
-primary service. For example, a heater with an independently controlled fan can
-declare:
+has a handler object named for its declaration key. For example, a heater
+with a linked fan and slat can declare:
 
 ```ts
 export = createAccessory({
@@ -136,9 +135,35 @@ to Fahrenheit. When a restored target value is outside the new subtype, the
 framework silently seeds the local HAP value with the first allowed mode. The
 next GET reads the implementation's current target state.
 
-HeaterCooler accepts one Fanv2 and one Slat as optional companions in either
-order. The framework links directly from the primary service to each declared
-companion on that accessory. Fanv2 and Slat can also be declared on their own.
+Declare any supported service in any order. The catalog defines directional
+companion links. Each declared companion links to its first eligible parent
+in declaration order, even when the companion precedes the parent. For example,
+the first declared HeaterCooler links to every declared Fanv2 and Slat.
+The first declared service without a parent is primary. A Switch remains
+independent and is primary when it precedes the HeaterCooler.
+
+Repeat a service by including its declaration again. One occurrence keeps its
+base key. Multiple occurrences use the base key followed by a 1-based ordinal
+for that service type, independent of interleaving. For example:
+
+```ts
+const services = [
+  { heaterCooler: { heat: [] } },
+  { fanv2: ['rotationSpeed'] },
+  { switch: [] },
+  { slat: [] },
+  { switch: [] },
+  { fanv2: ['currentFanState'] },
+] as const;
+```
+
+This requires handler fields named `heaterCooler`, `fanv21`, `switch1`, `slat`,
+`switch2` and `fanv22`. Pass the same keys to `createServiceHandlers`. Each
+instance has the GET, SET and update methods for its own selection. A repeated
+instance uses its numbered key as its HAP service subtype. Keep the declaration
+stable across restarts to preserve identity. Edits to order or count can change
+which instance a key identifies.
+
 Use HeaterCooler RotationSpeed for an integrated fan whose speed is controlled
 through the HeaterCooler service. The declaration cannot determine whether
 a separate Fanv2 controls the same physical fan.

@@ -72,7 +72,14 @@ From the Creator checkout, run the live integration smoke with exact Homebridge 
 npm run test:integration -- 2.0.0 2.5.1
 ```
 
-The smoke builds and packs an independently generated plugin with the local framework tarball, installs it in a temporary Homebridge instance, checks primary Switch services and their live GET/SET behavior, and restarts the bridge to check cached IDs and service counts.
+The smoke independently installs, builds and packs generated projects using
+the local framework tarball. It covers all four HeaterCooler subtypes, Fanv2 and
+Slat on the final supplied Homebridge version. For each supplied version, it
+runs Switch and a HeaterCooler + Fanv2 + Slat composite in temporary loopback
+Homebridge instances. It checks Switch GET/SET and cached IDs across a restart,
+and checks the composite's primary service, links, exact characteristic sets,
+initial values, and writes to every writable characteristic. Each write also
+checks that the other services and the second accessory retain their values.
 
 ## HeaterCooler, Fanv2 and Slat services
 
@@ -139,3 +146,21 @@ a separate Fanv2 controls the same physical fan.
 Service definitions and relationship rules are based on sections 2.3.2, 8.13,
 8.18, 8.34 and the characteristic tables in
 [Apple's HAP Accessory Interface Specification, release R2](https://forum.iobroker.net/assets/uploads/files/1634848447889-apple-spezifikation-homekit.pdf).
+
+### Generating service scaffolds
+
+Creator's internal `createPlugin` accepts the same ordered `services` tuple as
+`createAccessory`. Omitting it generates a Switch. The development CLI takes
+the declaration as JSON in `--services`. Creator validates it with the
+framework's `parseServices` before reserving the output directory.
+
+The generated implementation uses `DeclaredHandlers<typeof services>` to bind
+each handler object to the declaration, including the HeaterCooler subtype's
+target-state type. The framework catalog defines characteristic values,
+writability, default values, and subtype constraints. The runtime uses installed
+HAP definitions to validate values.
+
+Generated read-only getters return HAP defaults. Writable characteristics use
+temporary state grouped by service within each accessory instance. Replace
+that state with device reads and writes. The generated `setup` is empty and
+receives the schema-bound `AccessoryContext`.

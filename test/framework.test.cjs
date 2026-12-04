@@ -432,10 +432,36 @@ test('generation reports defaults whose guarantees depend on a branch or evaluat
 });
 
 test('the framework entry point exposes the initializer factory and immutable catalog', () => {
-  assert.deepEqual(Object.keys(require('homebridge-plugin-framework')), ['createSchemaPlugin', 'serviceCatalog']);
-  const { serviceCatalog } = require('homebridge-plugin-framework');
+  const { characteristicCatalog, characteristicHandlerSuffix, parseServices, serviceCatalog } = require('homebridge-plugin-framework');
+  assert.deepEqual(Object.keys(require('homebridge-plugin-framework')).sort(), [
+    'characteristicCatalog', 'characteristicHandlerSuffix', 'createSchemaPlugin', 'parseServices', 'serviceCatalog',
+  ]);
+  assert.ok(Object.isFrozen(characteristicCatalog));
+  assert.ok(Object.isFrozen(characteristicCatalog.on));
+  assert.equal(characteristicHandlerSuffix('rotationSpeed'), 'RotationSpeed');
+  assert.deepEqual(parseServices([{ heaterCooler: { cool: ['swingMode'] } }])[0], {
+    key: 'heaterCooler',
+    characteristics: ['active', 'currentHeaterCoolerState', 'targetHeaterCoolerState', 'currentTemperature',
+      'coolingThresholdTemperature', 'swingMode'],
+    optional: ['swingMode'],
+    subtype: 'cool',
+    targetModes: [2],
+    subtypeDefaults: { targetHeaterCoolerState: 2 },
+  });
   assert.ok(Object.isFrozen(serviceCatalog.heaterCooler.optional));
   assert.deepEqual(serviceCatalog.heaterCooler.companions, ['fanv2', 'slat']);
+});
+
+test('characteristic catalog defaults and writability match Homebridge HAP', async () => {
+  const { characteristicCatalog, characteristicHandlerSuffix } = require('homebridge-plugin-framework');
+  const HomebridgeAPI = await loadHomebridgeAPI();
+  const { Characteristic, Perms } = new HomebridgeAPI().hap;
+  for (const [key, { defaultValue, writable }] of Object.entries(characteristicCatalog)) {
+    const Type = Characteristic[characteristicHandlerSuffix(key)];
+    const characteristic = new Type();
+    assert.equal(characteristic.props.perms.includes(Perms.PAIRED_WRITE), writable, key);
+    assert.equal(characteristic.getDefaultValue(), defaultValue, key);
+  }
 });
 
 test('rejects unsupported service declarations passed by JavaScript callers', (t) => {

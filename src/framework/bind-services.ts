@@ -1,53 +1,8 @@
 import { isDeepStrictEqual } from 'node:util';
 import type { API, Logging, PlatformAccessory } from 'homebridge' with { "resolution-mode": "import" };
 import { isObject } from './package-schema.js';
-import { serviceCatalog } from './services.js';
-import type { CharacteristicKey, HeaterCoolerSubtype, ServiceKey } from './services.js';
-
-type ServiceDeclaration = {
-  readonly key: ServiceKey;
-  readonly characteristics: readonly CharacteristicKey[];
-  readonly targetModes?: readonly number[];
-};
-
-export function parseServices(raw: unknown): ServiceDeclaration[] {
-  if (!Array.isArray(raw) || raw.length === 0) {
-    throw new Error('Expected at least one service declaration');
-  }
-  const seen = new Set<ServiceKey>();
-  return Array.from(raw, (declaration: unknown, index): ServiceDeclaration => {
-    const keys = isObject(declaration) ? Object.keys(declaration) : [];
-    if (keys.length !== 1 || !Object.hasOwn(serviceCatalog, keys[0]) || !isObject(declaration)) {
-      throw new Error('Expected exactly one supported service per declaration');
-    }
-    const key = keys[0] as ServiceKey;
-    const spec = serviceCatalog[key];
-    const primary = seen.values().next().value;
-    if (seen.has(key) || (primary !== undefined && !(serviceCatalog[primary].companions as readonly ServiceKey[]).includes(key))) {
-      throw new Error(`Invalid companion service ${key} at position ${index + 1}`);
-    }
-    seen.add(key);
-    let optional = declaration[key];
-    let subtype;
-    if (key === 'heaterCooler') {
-      const { subtypes } = serviceCatalog.heaterCooler;
-      const keys = isObject(optional) ? Reflect.ownKeys(optional) : [];
-      const name = keys[0];
-      if (keys.length !== 1 || typeof name !== 'string' || !Object.hasOwn(subtypes, name) || !isObject(optional)) {
-        throw new Error('Expected exactly one supported HeaterCooler subtype');
-      }
-      subtype = subtypes[name as HeaterCoolerSubtype];
-      optional = optional[name];
-    }
-    const allowed: readonly CharacteristicKey[] = spec.optional;
-    if (!Array.isArray(optional) || new Set(optional).size !== optional.length
-      || Array.from(optional).some(value => !allowed.includes(value))) {
-      throw new Error(`Invalid optional characteristics for ${key}`);
-    }
-    const characteristics = [...spec.required, ...subtype?.thresholds ?? [], ...optional as CharacteristicKey[]];
-    return { key, characteristics, targetModes: subtype?.targetModes };
-  });
-}
+import { characteristicHandlerSuffix, serviceCatalog } from './services.js';
+import type { parseServices, ServiceKey } from './services.js';
 
 type HAP = API['hap'];
 type HAPService = PlatformAccessory['services'][number];
@@ -57,7 +12,7 @@ function serviceType(hap: HAP, key: ServiceKey) {
   return hap.Service[serviceCatalog[key].hapService];
 }
 
-export function prepareServices(hap: HAP, accessory: PlatformAccessory, declarations: readonly ServiceDeclaration[], id: string) {
+export function prepareServices(hap: HAP, accessory: PlatformAccessory, declarations: ReturnType<typeof parseServices>, id: string) {
   return declarations.map(declaration => {
     const Type = serviceType(hap, declaration.key);
     const existing = accessory.services.filter(service => service.UUID === Type.UUID);
@@ -66,10 +21,6 @@ export function prepareServices(hap: HAP, accessory: PlatformAccessory, declarat
     }
     return { declaration, Type, existing: existing[0] as HAPService | undefined };
   });
-}
-
-function handlerName(key: CharacteristicKey): Capitalize<CharacteristicKey> {
-  return (key[0].toUpperCase() + key.slice(1)) as Capitalize<CharacteristicKey>;
 }
 
 function accepts(characteristic: HAPCharacteristic, value: unknown): value is boolean | number {
@@ -104,7 +55,7 @@ export function planBindings(hap: HAP, services: ReturnType<typeof prepareServic
       throw new Error(`Missing ${declaration.key} handler object`);
     }
     const bindings = declaration.characteristics.map(key => {
-      const suffix = handlerName(key);
+      const suffix = characteristicHandlerSuffix(key);
       const characteristic = standard.getCharacteristic(hap.Characteristic[suffix]);
       if (key === 'targetHeaterCoolerState' && declaration.targetModes !== undefined) {
         const values = [...declaration.targetModes];

@@ -1,9 +1,11 @@
+import { isObject } from './package-schema.js';
+
 // HAP Specification R2, §§8.13, 8.18 and 8.34.
 const heating = 'heatingThresholdTemperature';
 const cooling = 'coolingThresholdTemperature';
 
 function heaterCoolerSubtype<
-  const Modes extends readonly (0 | 1 | 2)[],
+  const Modes extends readonly [0 | 1 | 2, ...(0 | 1 | 2)[]],
   const Thresholds extends readonly (typeof heating | typeof cooling)[],
 >(targetModes: Modes, thresholds: Thresholds) {
   return Object.freeze({ targetModes: Object.freeze(targetModes), thresholds: Object.freeze(thresholds) });
@@ -46,10 +48,32 @@ type CharacteristicValues = {
   targetTiltAngle: number;
 };
 
-type ReadOnlyCharacteristic = 'currentHeaterCoolerState' | 'currentTemperature' | 'currentFanState'
-  | 'currentSlatState' | 'slatType' | 'currentTiltAngle';
-
 export type CharacteristicKey = keyof CharacteristicValues;
+
+export const characteristicCatalog = Object.freeze({
+  on: Object.freeze({ writable: true, defaultValue: false }),
+  active: Object.freeze({ writable: true, defaultValue: 0 }),
+  currentHeaterCoolerState: Object.freeze({ writable: false, defaultValue: 0 }),
+  targetHeaterCoolerState: Object.freeze({ writable: true, defaultValue: 0 }),
+  currentTemperature: Object.freeze({ writable: false, defaultValue: 0 }),
+  coolingThresholdTemperature: Object.freeze({ writable: true, defaultValue: 10 }),
+  heatingThresholdTemperature: Object.freeze({ writable: true, defaultValue: 0 }),
+  lockPhysicalControls: Object.freeze({ writable: true, defaultValue: 0 }),
+  rotationSpeed: Object.freeze({ writable: true, defaultValue: 0 }),
+  swingMode: Object.freeze({ writable: true, defaultValue: 0 }),
+  temperatureDisplayUnits: Object.freeze({ writable: true, defaultValue: 0 }),
+  currentFanState: Object.freeze({ writable: false, defaultValue: 0 }),
+  targetFanState: Object.freeze({ writable: true, defaultValue: 0 }),
+  rotationDirection: Object.freeze({ writable: true, defaultValue: 0 }),
+  currentSlatState: Object.freeze({ writable: false, defaultValue: 0 }),
+  slatType: Object.freeze({ writable: false, defaultValue: 0 }),
+  currentTiltAngle: Object.freeze({ writable: false, defaultValue: -90 }),
+  targetTiltAngle: Object.freeze({ writable: true, defaultValue: -90 }),
+} satisfies { [Key in CharacteristicKey]: { readonly writable: boolean; readonly defaultValue: CharacteristicValues[Key] } });
+
+type ReadOnlyCharacteristic = {
+  [Key in CharacteristicKey]: typeof characteristicCatalog[Key]['writable'] extends false ? Key : never;
+}[CharacteristicKey];
 
 export const serviceCatalog = Object.freeze({
   switch: catalogEntry('Switch', ['on'], [], [], null),
@@ -145,3 +169,62 @@ type UnknownSubtypes<Entry> = Entry extends { readonly heaterCooler: infer Selec
 
 export type CheckServices<S extends Services> =
   [UnknownKeys<S[number]> | UnknownSubtypes<S[number]>] extends [never] ? unknown : never;
+
+type ServiceDeclaration = {
+  readonly key: ServiceKey;
+  readonly characteristics: readonly CharacteristicKey[];
+  readonly optional: readonly CharacteristicKey[];
+  readonly subtype?: string;
+  readonly targetModes?: readonly number[];
+  readonly subtypeDefaults?: Readonly<Partial<CharacteristicValues>>;
+};
+
+export function parseServices(raw: unknown): ServiceDeclaration[] {
+  if (!Array.isArray(raw) || raw.length === 0) {
+    throw new Error('Expected at least one service declaration');
+  }
+  const seen = new Set<ServiceKey>();
+  return Array.from(raw, (declaration: unknown, index): ServiceDeclaration => {
+    const keys = isObject(declaration) ? Reflect.ownKeys(declaration) : [];
+    if (keys.length !== 1 || typeof keys[0] !== 'string' || !Object.hasOwn(serviceCatalog, keys[0]) || !isObject(declaration)) {
+      throw new Error('Expected exactly one supported service per declaration');
+    }
+    const key = keys[0] as ServiceKey;
+    const spec = serviceCatalog[key];
+    const primary = seen.values().next().value;
+    if (seen.has(key) || (primary !== undefined && !(serviceCatalog[primary].companions as readonly ServiceKey[]).includes(key))) {
+      throw new Error(`Invalid companion service ${key} at position ${index + 1}`);
+    }
+    seen.add(key);
+    let optional = declaration[key];
+    let subtype;
+    let subtypeName: string | undefined;
+    if ('subtypes' in spec) {
+      const { subtypes } = spec;
+      const keys = isObject(optional) ? Reflect.ownKeys(optional) : [];
+      const name = keys[0];
+      if (keys.length !== 1 || typeof name !== 'string' || !Object.hasOwn(subtypes, name) || !isObject(optional)) {
+        throw new Error(`Expected exactly one supported ${spec.hapService} subtype`);
+      }
+      subtypeName = name;
+      subtype = subtypes[name as keyof typeof subtypes];
+      optional = optional[name];
+    }
+    const allowed: readonly CharacteristicKey[] = spec.optional;
+    const selected: unknown[] = Array.isArray(optional) ? Array.from(optional) : [];
+    if (!Array.isArray(optional) || new Set(selected).size !== selected.length
+      || selected.some(value => !allowed.includes(value as CharacteristicKey))) {
+      throw new Error(`Invalid optional characteristics for ${key}`);
+    }
+    const selectedOptional = selected as CharacteristicKey[];
+    const characteristics = [...spec.required, ...(subtype?.thresholds ?? []), ...selectedOptional];
+    return {
+      key, characteristics, optional: selectedOptional, subtype: subtypeName, targetModes: subtype?.targetModes,
+      subtypeDefaults: subtype && { targetHeaterCoolerState: subtype.targetModes[0] },
+    };
+  });
+}
+
+export function characteristicHandlerSuffix(key: CharacteristicKey): Capitalize<CharacteristicKey> {
+  return (key[0].toUpperCase() + key.slice(1)) as Capitalize<CharacteristicKey>;
+}

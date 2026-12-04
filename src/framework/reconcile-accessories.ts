@@ -3,7 +3,7 @@ import { isObject } from './package-schema.js';
 import type { PluginMetadata } from './package-schema.js';
 import type { AccessoryConfig, AccessoryLifecycle } from './accessory.js';
 import { bindServices, planBindings, prepareServices } from './bind-services.js';
-import type { parseServices } from './bind-services.js';
+import type { parseServices } from './services.js';
 
 function isAccessoryConfig(value: unknown): value is AccessoryConfig {
   return isObject(value) && typeof value.id === 'string' && value.id.length > 0

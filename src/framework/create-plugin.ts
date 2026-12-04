@@ -3,7 +3,7 @@ import type { ErrorObject, ValidateFunction } from 'ajv';
 import { loadPackageSchema, schemaFingerprint } from './package-schema.js';
 import { configuredAccessories, reconcileAccessories } from './reconcile-accessories.js';
 import type { AccessoryConfig, AccessoryLifecycle } from './accessory.js';
-import { parseServices } from './bind-services.js';
+import { parseServices } from './services.js';
 import type { CheckServices, DeclaredHandlers, Services } from './services.js';
 import { compileConfigValidator, validateConfigCopy } from './validate-config.js';
 
